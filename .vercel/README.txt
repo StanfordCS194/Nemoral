@@ -9,3 +9,4 @@ The "project.json" file contains:
 > Should I commit the ".vercel" folder?
 No, you should not share the ".vercel" folder with anyone.
 Upon creation, it will be automatically added to your ".gitignore" file.
+https://bloximages.chicago2.vip.townnews.com/nwitimes.com/content/tncms/assets/v3/editorial/4/8f/48f251ca-5848-49a6-9e56-e7b73a0ffa87/69f297ccb61d6.pdf.pdf
