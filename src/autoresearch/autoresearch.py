@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal, Mapping
 from uuid import uuid4
+from rouge_score import rouge_scorer
 
 import anthropic
 
@@ -1288,25 +1289,118 @@ def check_early_stop(metrics: TrainingMetrics) -> bool:
 
 # ─── EVALUATE HELPERS ─────────────────────────────────────────────────────────
 
+def compute_accuracy(predictions: list[str], references: list[str]) -> float:
+    if not predictions:
+        return 0.0
+    return sum(p == r for p, r in zip(predictions, references)) / len(references)
+
+def compute_f1_score(predictions: list[str], references: list[str]) -> tuple[float, float, float]:
+    if not predictions:
+        return 0.0, 0.0, 0.0
+    classes = set(references)
+    per_precision, per_recall, per_f1 = [], [], []
+    
+    for c in classes:
+        true_positive = sum(p == c and r == c for p, r in zip(predictions, references))
+        false_positive = sum(p == c and r != c for p, r in zip(predictions, references))
+        false_negative = sum(p != c and r == c for p, r in zip(predictions, references))
+
+        if (true_positive + false_positive) > 0:
+            precision = true_positive / (true_positive + false_positive)
+        else:
+            precision = 0.0
+        
+        recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) > 0 else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+        per_precision.append(precision)
+        per_recall.append(recall)
+        per_f1.append(f1)
+    k = len(per_f1)
+
+    return sum(per_f1) / k, sum(per_precision) / k, sum(per_recall) / k
+
+def compute_rouge(predictions: list[str], references: list[str], variant: str) -> float:
+    if not predictions:
+        return 0.0
+    scorer = rouge_scorer.RougeScorer([variant], use_stemmer=True)
+    scores = []
+    for pred, ref in zip(predictions, references):
+        result = scorer.score(ref, pred)
+        scores.append(result[variant].fmeasure)
+    return sum(scores) / len(scores)
+
+
+
 def run_evals(model_path: str, eval_suite: EvalSuite) -> EvalScore:
-    """Score Tinker SFT artifacts using val loss as the v1 proxy metric."""
-    _ = eval_suite
-    metrics_path = Path(model_path) / "metrics.json"
-    if not metrics_path.exists():
-        raise FileNotFoundError(f"Missing Tinker metrics artifact: {metrics_path}")
-    raw_metrics = json.loads(metrics_path.read_text())
-    val_loss = float(raw_metrics.get("val_loss", raw_metrics.get("train_loss", float("nan"))))
-    scalar = 0.0 if not math.isfinite(val_loss) or val_loss < 0 else 1.0 / (1.0 + val_loss)
-    metrics = {
-        "train_loss": float(raw_metrics.get("train_loss", val_loss)),
-        "val_loss": val_loss,
-        "test_loss": float(raw_metrics.get("test_loss", val_loss)),
-        "primary_metric": scalar,
-    }
+    """Runs the evaluation suite against the model and returns a scalar score + per-metric breakdown."""
+    # Wire-in point for the model inference layer (transformers / PEFT / Tinker artifacts).
+    #
+    # Expected implementation:
+    #   1. Load the model from model_path (AutoModelForSequenceClassification or equivalent).
+    #   2. Load the test split from eval_suite["test_split_path"].
+    #   3. Run inference and compute each metric in eval_suite["metrics"].
+    #   4. If eval_suite["use_llm_grading"], call Claude to score free-form outputs.
+    #   5. Return EvalScore with scalar = primary metric value, metrics = per-metric dict.
+    #
+    # Blocked on: transformers model loading + Tinker artifact download (F4).
+
+    # Step 1: load the test data
+    test_path = Path(eval_suite["test_split_path"])
+    examples = [json.loads(line) for line in test_path.read_text().splitlines() if line.strip()]
+    inputs = [ex["input"] for ex in examples]
+    labels = [ex["label"] for ex in examples]
+
+    # Step 2: Get predictions — BLOCKED, needs Tinker SamplingClient or transformers
+    # predictions = get_predictions(model_path, inputs)
+    raise NotImplementedError("model inference not yet wired up")
+
+    # Step 3: Compute each metric
+    metric_scores: dict[str, float] = {}
+    for metric in eval_suite["metrics"]:
+        if metric == "accuracy":
+            metric_scores[metric] = compute_accuracy(predictions, labels)
+        elif metric == "f1":
+            metric_scores[metric] = compute_f1_score(predictions, labels)[0]
+        elif metric == "rouge_l":
+            metric_scores[metric] = compute_rouge(predictions, labels, "rouge_l")
+        elif metric == "rouge_1":
+            metric_scores[metric] = compute_rouge(predictions, labels, "rouge_1")
+        elif metric == "bleu":
+            metric_scores[metric] = compute_rouge(predictions, labels, "rougeL")
+        else:
+            metric_scores[metric] = 0.0
+
+    scalar = metric_scores.get(eval_suite["primary_metric"], 0.0)
+    critique = ""
+
+    if eval_suite["use_llm_grading"]:
+        client = anthropic.Anthropic()
+        user = f"""You are evaluating model outputs for an ML training run.
+
+Primary metric: {eval_suite["primary_metric"]}
+
+Sample predictions vs references (first 10):
+{json.dumps([{"prediction": p, "reference": r} for p, r in zip(predictions[:10], labels[:10])], indent=2)}
+
+Rate the overall output quality from 0.0 to 1.0 and provide a one-sentence critique.
+Respond with JSON only:
+{{"score": 0.0, "critique": "..."}}"""
+
+        message = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=256,
+            messages=[{"role": "user", "content": user}],
+        )
+        parsed = json.loads(message.content[0].text.strip())
+        llm_score = parsed["score"]
+        critique = parsed["critique"]
+        scalar = (scalar + llm_score) / 2  # blend heuristic + LLM score
+
+    # Step 5: Return EvalScore
     return {
         "scalar": scalar,
-        "metrics": metrics,
-        "critique": "Tinker SFT v1 score uses primary_metric = 1 / (1 + val_loss).",
+        "metrics": metric_scores,
+        "critique": critique,
     }
 
 
