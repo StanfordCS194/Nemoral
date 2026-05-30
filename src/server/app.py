@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from src.data_sources import looks_like_local_data_path, normalize_hf_dataset_source
 from src.manager.manager import invoke_manager_graph
@@ -117,6 +118,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Serve built frontend if the static dir exists (Docker / production mode)
+_STATIC_DIR = Path(__file__).parent.parent.parent / "static"
+if _STATIC_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_STATIC_DIR / "assets")), name="assets")
+
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/{full_path:path}", response_class=HTMLResponse)
+    def serve_frontend(full_path: str = "") -> HTMLResponse:
+        # Don't intercept API routes
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        index = _STATIC_DIR / "index.html"
+        return HTMLResponse(content=index.read_text(), status_code=200)
 
 
 @dataclass
