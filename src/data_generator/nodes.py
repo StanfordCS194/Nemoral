@@ -26,9 +26,6 @@ def route_node(state: DataGenState) -> dict:
     if path and Path(path).exists():
         #If state contains data-path
         return {"mode": "A"}
-
-
-        
     #  looks inside state["config"] and also optionally at path to see whether the orchestrator specified explicit Hugging Face dataset references.
     explicit_ids = parse_explicit_hf_dataset_ids(state["config"], path)
     if explicit_ids:
