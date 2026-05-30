@@ -100,6 +100,103 @@ The most useful files are:
 - `human_readable.md`: curation-facing human-readable summary
 - `source_human_readable.md`: source acquisition report from the original mode
 
+## Sub-Agent 2 Handoff
+
+The main handoff file from sub-agent 1 into sub-agent 2 is:
+
+- `raw_handoff_data.json`
+
+For the real Mode C web acquisition flow, the most important handoff artifact is:
+
+- [`artifacts/data_generator/test_mode_c_web_robust/raw_handoff_data.json`](</Users/ronpolonsky/Desktop/CS194W/spr26-Team-26/artifacts/data_generator/test_mode_c_web_robust/raw_handoff_data.json>)
+
+This file is what the data curation sub-agent reads for:
+
+- real corpus aggregation
+- real chunking
+- real structured-example extraction
+- interpretable dataset artifact writing
+
+## Live LLM Setup For Sub-Agent 2
+
+The current live setup uses an open-weight model served on Modal:
+
+- provider: `openai_compatible`
+- model: `Qwen/Qwen2.5-7B-Instruct`
+- serving stack: `vLLM`
+- endpoint shape: OpenAI-compatible `/v1/chat/completions`
+
+Even though the provider name is `openai_compatible`, the model is still Qwen. The name only refers to the HTTP API format.
+
+Use these environment variables before running live curation:
+
+```bash
+export DATA_CURATION_LLM_PROVIDER=openai_compatible
+export DATA_CURATION_LLM_MODEL=Qwen/Qwen2.5-7B-Instruct
+export DATA_CURATION_LLM_BASE_URL=https://ronpo--data-curation-qwen-vllm-serve.modal.run/v1
+export DATA_CURATION_LLM_API_KEY=token-abc123
+export DATA_CURATION_LLM_TIMEOUT_SEC=300
+export DATA_CURATION_LLM_MAX_TOKENS=256
+```
+
+Useful controls:
+
+- `DATA_CURATION_MAX_CHUNKS`: limit how many chunks are processed for smoke tests
+- `DATA_CURATION_ARTIFACT_DIR`: override the output directory
+
+Example smoke-test configuration:
+
+```bash
+export DATA_CURATION_MAX_CHUNKS=3
+```
+
+## Run Real Handoff + Real Chunking + Real LLM Calls
+
+To run the real first-sub-agent handoff through the live data-curation pipeline and save interpretable artifacts:
+
+```bash
+source .venv/bin/activate
+export DATA_CURATION_LLM_PROVIDER=openai_compatible
+export DATA_CURATION_LLM_MODEL=Qwen/Qwen2.5-7B-Instruct
+export DATA_CURATION_LLM_BASE_URL=https://ronpo--data-curation-qwen-vllm-serve.modal.run/v1
+export DATA_CURATION_LLM_API_KEY=token-abc123
+export DATA_CURATION_LLM_TIMEOUT_SEC=300
+export DATA_CURATION_LLM_MAX_TOKENS=256
+export DATA_CURATION_MAX_CHUNKS=3
+PYTHONPATH=. python3 scripts/run_data_curation_live.py
+```
+
+This uses:
+
+- the real handoff from `artifacts/data_generator/test_mode_c_web_robust/raw_handoff_data.json`
+- real chunking in sub-agent 2
+- real Qwen/vLLM inference
+- the same interpretable saved format used so far
+
+The default live output directory is:
+
+- [`artifacts/data_curation/live_mode_c_qwen_run`](</Users/ronpolonsky/Desktop/CS194W/spr26-Team-26/artifacts/data_curation/live_mode_c_qwen_run>)
+
+Inside that directory, open:
+
+- `manifest.json`
+- `train.jsonl`
+- `val.jsonl`
+- `test.jsonl`
+- `summary.json`
+
+The row format is intentionally interpretable and includes:
+
+- `input`
+- `output`
+- `evidence_span`
+- `confidence`
+- `source_chunk_id`
+- `source_doc_ids`
+- `source_locator`
+- `source_kind`
+- `metadata`
+
 ## Quick Interpretation Tip
 
 One source file can produce many `record_id` values in the final handoff payload.
