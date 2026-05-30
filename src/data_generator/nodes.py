@@ -24,7 +24,6 @@ def route_node(state: DataGenState) -> dict:
     path = state.get("data_path")
     if path and Path(path).exists():
         return {"mode": "A"}
-
     explicit_ids = parse_explicit_hf_dataset_ids(state["config"], path)
     if explicit_ids:
         return {"mode": "B"}
