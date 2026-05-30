@@ -81,6 +81,28 @@ def determine_data_schema(
     return infer_schema_without_teacher(config)
 
 
+def _infer_classification_labels(prompt: str) -> tuple[str, str]:
+    """Infer task-appropriate class labels from the task prompt."""
+    prompt_lower = prompt.lower()
+    # Sentiment analysis
+    if any(w in prompt_lower for w in ["sentiment", "positive", "negative", "emotion", "opinion", "review"]):
+        return "positive, negative", "positive"
+    # Spam / ham detection
+    if any(w in prompt_lower for w in ["spam", "ham", "junk", "phishing"]):
+        return "spam, ham", "ham"
+    # Toxicity / hate speech
+    if any(w in prompt_lower for w in ["toxic", "hate", "offensive", "abuse", "harmful"]):
+        return "toxic, non_toxic", "non_toxic"
+    # Entailment / NLI
+    if any(w in prompt_lower for w in ["entail", "contradict", "neutral", "inference", "nli"]):
+        return "entailment, contradiction, neutral", "entailment"
+    # Intent / topic classification
+    if any(w in prompt_lower for w in ["intent", "topic", "categor", "label", "class"]):
+        return "relevant, not_relevant", "relevant"
+    # Default
+    return "relevant, not_relevant", "relevant"
+
+
 def infer_schema_without_teacher(config: OrchestrationConfig | Mapping[str, Any]) -> DataSchema:
     """Deterministic schema inference for tests and offline demos."""
     prompt = _task_prompt(config)
@@ -91,9 +113,10 @@ def infer_schema_without_teacher(config: OrchestrationConfig | Mapping[str, Any]
 
     if "classification" in task_type:
         labels = expected_labels or ["relevant", "not_relevant"]
-        output_format = f"one of: {', '.join(labels)}"
+        labels_str = ', '.join(labels)
+        output_format = f"one of: {labels_str}"
         output_description = (
-            "A short class label indicating whether the input matches the task."
+            f"A class label for the input. One of: {labels_str}."
         )
         example_output = labels[0]
     elif task_type in {"seq2seq", "summarization", "translation"}:
@@ -953,7 +976,16 @@ def _label_for_bucket(
         return "not_relevant"
     if hint == "relevant" and "relevant" in labels:
         return "relevant"
-    return labels[index % len(labels)]
+    # Map generic hints to actual labels when schema has domain-specific labels
+    # e.g. "relevant" → first label (positive class), "not_relevant" → last label (negative class)
+    if labels:
+        if hint == "relevant":
+            return labels[0]
+        if hint == "not_relevant":
+            return labels[-1]
+        if hint == "mixed":
+            return labels[index % len(labels)]
+    return labels[index % len(labels)] if labels else hint
 
 
 def _output_for_label(
