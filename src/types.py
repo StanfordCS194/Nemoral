@@ -286,6 +286,22 @@ class DataGenState(TypedDict, total=False):
     web_acquisition_error: str | None
 
 
+class DataCurationState(TypedDict, total=False):
+    handoff: dict
+    config: OrchestrationConfig
+    mode_used: str | None
+    raw_documents: list[dict]
+    extraction_schema: dict
+    chunks: list[dict]
+    extracted_examples: list[dict]
+    rejected_examples: list[dict]
+    dataset: StandardDataset | None
+    validation_report: ValidationReport | None
+    quality_notes: str
+    artifact_paths: dict[str, str]
+    result: DatasetResult | None
+
+
 class AutoResearchState(TypedDict):
     plan: TrainingPlan
     config: OrchestrationConfig
