@@ -1,18 +1,23 @@
 import { useTrainingSimulation } from './hooks/useTrainingSimulation';
+import { useTrainingRun } from './hooks/useTrainingRun';
+import { isBackendApiConfigured } from './api/runs';
 import InputForm from './components/InputForm';
 import Dashboard from './components/Dashboard';
-import type { TaskType, SkillLevel } from './types';
+import type { StartTraining } from './types';
 
 export default function App() {
-  const { state, start, approve, reject, reset } = useTrainingSimulation();
+  const simulation = useTrainingSimulation();
+  const backend = useTrainingRun();
+  const controller = isBackendApiConfigured() ? backend : simulation;
+  const { state, start, reset, cancel } = controller;
 
-  const handleStart = (prompt: string, budget: number, taskType: TaskType, skillLevel: SkillLevel) => {
-    start(prompt, budget, taskType, skillLevel);
+  const handleStart: StartTraining = (prompt, budget, taskType, dataPath = null) => {
+    return start(prompt, budget, taskType, dataPath);
   };
 
   if (state.status === 'idle') {
     return <InputForm onStart={handleStart} />;
   }
 
-  return <Dashboard state={state} onReset={reset} onApprove={approve} onReject={reject} />;
+  return <Dashboard state={state} onReset={reset} onCancel={cancel} />;
 }
