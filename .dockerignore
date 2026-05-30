@@ -1,0 +1,14 @@
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+outputs/
+.env
+.git/
+node_modules/
+ml-agent-frontend/node_modules/
+ml-agent-frontend/dist/
+spec-site/node_modules/
+*.mp4
+*.pdf
+*.docx

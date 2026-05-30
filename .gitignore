@@ -26,6 +26,9 @@ env/
 # AutoResearch runtime outputs (diary, run logs — not source)
 outputs/
 
+# Vercel
+.vercel/
+
 # Editor / OS
 .DS_Store
 .idea/
