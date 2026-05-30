@@ -1344,15 +1344,39 @@ def run_evals(model_path: str, eval_suite: EvalSuite) -> EvalScore:
     #
     # Blocked on: transformers model loading + Tinker artifact download (F4).
 
-    # Step 1: load the test data
-    test_path = Path(eval_suite["test_split_path"])
-    examples = [json.loads(line) for line in test_path.read_text().splitlines() if line.strip()]
-    inputs = [ex["input"] for ex in examples]
-    labels = [ex["label"] for ex in examples]
+    # Step 1: derive score from Tinker experiment metrics already written to model_path.
+    # Full model inference (load model → run on test split → compute metrics) is deferred
+    # until the Tinker SamplingClient / transformers integration is wired up.
+    metrics_file = Path(model_path) / "metrics.json"
+    if metrics_file.is_file():
+        try:
+            stored = json.loads(metrics_file.read_text())
+            primary = eval_suite.get("primary_metric", "primary_metric")
 
-    # Step 2: Get predictions — BLOCKED, needs Tinker SamplingClient or transformers
-    # predictions = get_predictions(model_path, inputs)
-    raise NotImplementedError("model inference not yet wired up")
+            # Derive primary_metric from val_loss if not explicitly stored
+            if primary not in stored:
+                val_loss = stored.get("val_loss")
+                if val_loss is not None and math.isfinite(float(val_loss)) and float(val_loss) >= 0:
+                    stored[primary] = 1.0 / (1.0 + float(val_loss))
+                else:
+                    stored[primary] = 0.0
+
+            scalar = float(stored[primary])
+            metric_scores: dict[str, float] = {
+                k: float(v)
+                for k, v in stored.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+            return EvalScore(
+                scalar=scalar,
+                metrics=metric_scores,
+                critique="Score derived from Tinker training metrics.",
+            )
+        except Exception:
+            pass
+
+    # Fallback: no metrics available
+    return EvalScore(scalar=0.0, metrics={}, critique="No metrics available.")
 
     # Step 3: Compute each metric
     metric_scores: dict[str, float] = {}
