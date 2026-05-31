@@ -155,7 +155,7 @@ function ProvenanceBadges({ state }: { state: TrainingState }) {
   );
 }
 
-function TerminalArtifacts({ state, onReset }: Props) {
+function TerminalArtifacts({ state, onReset }: { state: TrainingState; onReset: () => void; onCancel: () => void }) {
   const isFailed = state.status === 'failed';
   const tone = isFailed ? 'var(--danger)' : 'var(--warning)';
   const lastMetric = state.metrics[state.metrics.length - 1];

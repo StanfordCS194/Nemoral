@@ -306,5 +306,5 @@ export function useTrainingSimulation() {
     }));
   }, []);
 
-  return { state, start, reset, cancel, approve: undefined };
+  return { state, start, reset, cancel, approve: async () => {} };
 }

@@ -19,5 +19,5 @@ export default function App() {
     return <InputForm onStart={handleStart} />;
   }
 
-  return <Dashboard state={state} onReset={reset} onCancel={cancel} onApprove={approve ?? (() => {})} />;
+  return <Dashboard state={state} onReset={reset} onCancel={cancel} onApprove={approve} />;
 }

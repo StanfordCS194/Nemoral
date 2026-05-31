@@ -213,5 +213,24 @@ export function useTrainingRun() {
     }
   }, [state.runId, state.status, stopPolling]);
 
-  return { state, start, reset, cancel };
+  const approve = useCallback(async () => {
+    const runId = runIdRef.current ?? state.runId;
+    if (!runId || state.status !== 'awaiting_approval') {
+      return;
+    }
+
+    try {
+      const next = await approveRun(runId);
+      setState(stateFromBackend(next));
+    } catch (error) {
+      setState(prev => ({
+        ...withTerminalStages({ ...prev, status: 'failed' }),
+        status: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+      }));
+      stopPolling();
+    }
+  }, [state.runId, state.status, stopPolling]);
+
+  return { state, start, reset, cancel, approve };
 }

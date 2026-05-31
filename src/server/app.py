@@ -172,10 +172,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Serve built frontend if the static dir exists (Docker / production mode)
 _STATIC_DIR = Path(__file__).parent.parent.parent / "static"
-if _STATIC_DIR.is_dir():
-    app.mount("/assets", StaticFiles(directory=str(_STATIC_DIR / "assets")), name="assets")
 
 
 @dataclass
@@ -1418,11 +1415,12 @@ def _reset_runs_for_tests() -> None:
         _RUNS.clear()
 
 
+# ── Serve built frontend (MUST be registered last so API routes take priority) ──
 if _STATIC_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_STATIC_DIR / "assets")), name="assets")
+
     @app.get("/", response_class=HTMLResponse)
     @app.get("/{full_path:path}", response_class=HTMLResponse)
     def serve_frontend(full_path: str = "") -> HTMLResponse:
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404)
         index = _STATIC_DIR / "index.html"
-        return HTMLResponse(content=index.read_text(encoding="utf-8"), status_code=200)
+        return HTMLResponse(content=index.read_text(), status_code=200)
