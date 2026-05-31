@@ -176,6 +176,85 @@ def _write_data_generator_debug_artifacts(
     )
 
 
+def _write_data_curation_artifacts(
+    root: Path,
+    *,
+    labels: list[str] | None = None,
+) -> None:
+    labels = labels or ["positive", "negative"]
+    artifact_dir = root / "data_curation" / "artifacts"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = artifact_dir / "manifest.json"
+    result_path = artifact_dir / "result.json"
+    human_readable_path = artifact_dir / "human_readable.md"
+    train_path = artifact_dir / "train.jsonl"
+    val_path = artifact_dir / "val.jsonl"
+    test_path = artifact_dir / "test.jsonl"
+    summary_path = artifact_dir / "summary.json"
+
+    manifest = {
+        "target_subagent": "data_curation",
+        "mode_used": "C",
+        "schema": {
+            "schema_version": "extraction_schema.v1",
+            "task_type": "text-classification",
+            "input_fields": ["text"],
+            "output_fields": ["label"],
+            "label_space": labels,
+        },
+        "dataset": {
+            "path": str(artifact_dir),
+            "format": "jsonl",
+            "train_size": 2,
+            "val_size": 1,
+            "test_size": 1,
+        },
+        "validation_report": {"passed": True, "issues": [], "sample_accuracy_estimate": 1.0},
+        "artifacts": {
+            "train": str(train_path),
+            "val": str(val_path),
+            "test": str(test_path),
+            "summary": str(summary_path),
+        },
+    }
+    result = {
+        "dataset": manifest["dataset"],
+        "mode_used": "C",
+        "schema": manifest["schema"],
+        "validation_report": manifest["validation_report"],
+        "artifact_paths": {
+            "manifest": str(manifest_path),
+            "human_readable": str(human_readable_path),
+            "train": str(train_path),
+            "val": str(val_path),
+            "test": str(test_path),
+            "summary": str(summary_path),
+        },
+    }
+    train_path.write_text(
+        json.dumps({"text": "good movie", "label": labels[0]}) + "\n"
+        + json.dumps({"text": "bad movie", "label": labels[1]}) + "\n",
+        encoding="utf-8",
+    )
+    val_path.write_text(json.dumps({"text": "fine movie", "label": labels[0]}) + "\n", encoding="utf-8")
+    test_path.write_text(json.dumps({"text": "awful movie", "label": labels[1]}) + "\n", encoding="utf-8")
+    summary_path.write_text(json.dumps({"rows": 4}), encoding="utf-8")
+    human_readable_path.write_text("# Data Curation Run\n\nlabels: positive, negative\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+    (root / "data_curation" / "latest_run.json").write_text(
+        json.dumps(
+            {
+                "artifact_dir": str(artifact_dir),
+                "manifest_path": str(manifest_path),
+                "human_readable_path": str(human_readable_path),
+                "result_path": str(result_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def _fake_budget_skipped_model(tmp_path):
     run_dir = tmp_path / "experiments" / "budget-skipped-run"
     _write_budget_skip_artifacts(run_dir, run_id="budget-skipped-run")
@@ -915,6 +994,108 @@ def test_running_run_hides_budget_skip_sentinel_metrics(tmp_path, monkeypatch):
     assert [item["experiment"] for item in state["iterations"]] == [
         "Increase learning rate"
     ]
+
+
+def test_completed_run_supports_live_inference_from_final_sampler(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def fake_invoke(prompt, budget, data_path=None, task_type_hint=None):
+        root = get_output_root()
+        assert root is not None
+        run_dir = root / "experiments" / "tinker-run"
+        _write_tinker_artifacts(
+            run_dir,
+            run_id="tinker-run",
+            state_path="tinker://state/abc",
+            sampler_path="tinker://sampler/final",
+            backend="tinker_sft",
+        )
+        _write_data_curation_artifacts(root)
+        result = _fake_model(root, total_cost=1.25)
+        result["weights_path"] = str(run_dir)
+        result["data_curation"] = json.loads(
+            (root / "data_curation" / "artifacts" / "result.json").read_text(encoding="utf-8")
+        )
+        return result
+
+    monkeypatch.setattr(server_app, "invoke_manager_graph", fake_invoke)
+    monkeypatch.setattr(server_app, "create_service_client", lambda: object())
+    monkeypatch.setattr(server_app, "create_sampling_client", lambda client, model_path: object())
+    monkeypatch.setattr(
+        server_app,
+        "sample_text",
+        lambda sampling_client, prompt_text, **_kwargs: ["positive"],
+    )
+    client = TestClient(server_app.app)
+
+    response = client.post(
+        "/api/runs",
+        json={
+            "prompt": "Classify movie sentiment",
+            "budget": 5,
+            "task_type": "classification",
+        },
+    )
+
+    assert response.status_code == 200
+    run_id = response.json()["run_id"]
+    _wait_for_status(client, run_id, "complete")
+
+    infer_response = client.post(
+        f"/api/runs/{run_id}/infer",
+        json={"text": "I absolutely loved this movie."},
+    )
+
+    assert infer_response.status_code == 200
+    payload = infer_response.json()
+    assert payload["run_id"] == run_id
+    assert payload["samplerPath"] == "tinker://sampler/final"
+    assert payload["predictedLabel"] == "positive"
+    assert payload["labelSpace"] == ["positive", "negative"]
+    assert "Respond with only one label" in payload["promptUsed"]
+
+
+def test_inference_rejects_dry_run_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def fake_invoke(prompt, budget, data_path=None, task_type_hint=None):
+        root = get_output_root()
+        assert root is not None
+        run_dir = root / "experiments" / "dry-run"
+        _write_tinker_artifacts(
+            run_dir,
+            run_id="dry-run",
+            state_path="dry-run://state/abc",
+            sampler_path="dry-run://sampler/abc",
+            backend="dry_run",
+        )
+        _write_data_curation_artifacts(root)
+        result = _fake_model(root, total_cost=0.0)
+        result["weights_path"] = str(run_dir)
+        return result
+
+    monkeypatch.setattr(server_app, "invoke_manager_graph", fake_invoke)
+    client = TestClient(server_app.app)
+
+    response = client.post(
+        "/api/runs",
+        json={
+            "prompt": "Classify movie sentiment",
+            "budget": 5,
+            "task_type": "classification",
+        },
+    )
+    assert response.status_code == 200
+    run_id = response.json()["run_id"]
+    _wait_for_status(client, run_id, "complete")
+
+    infer_response = client.post(
+        f"/api/runs/{run_id}/infer",
+        json={"text": "I absolutely loved this movie."},
+    )
+
+    assert infer_response.status_code == 409
+    assert "dry-run" in infer_response.json()["detail"]
 
 
 def test_budget_preflight_skip_is_not_reported_as_complete(tmp_path, monkeypatch):

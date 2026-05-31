@@ -19,6 +19,23 @@ class RunCreated(BaseModel):
     status: Literal["running"]
 
 
+class RunInferenceRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=8000)
+    maxNewTokens: int = Field(default=16, ge=1, le=256)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+
+class RunInferenceResponse(BaseModel):
+    run_id: str
+    modelName: str | None = None
+    samplerPath: str | None = None
+    taskType: str | None = None
+    labelSpace: list[str] = Field(default_factory=list)
+    promptUsed: str
+    outputText: str
+    predictedLabel: str | None = None
+
+
 class PipelineStage(BaseModel):
     id: int
     label: str

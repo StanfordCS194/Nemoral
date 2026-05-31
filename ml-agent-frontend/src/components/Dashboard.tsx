@@ -6,6 +6,7 @@ import MetricsChart from './MetricsChart';
 import IterationsList from './IterationsList';
 import ActivityLog from './ActivityLog';
 import FinalResults from './FinalResults';
+import FinalizedDataPanel from './FinalizedDataPanel';
 import {
   formatPrimaryMetric,
   iterationMetricValue,
@@ -310,6 +311,13 @@ export default function Dashboard({ state, onReset, onCancel }: Props) {
   const canCancel = state.status === 'running' || state.status === 'cancelling';
   const hasCancelledArtifacts = state.status === 'cancelled' && Boolean(state.artifacts);
   const hasTerminalArtifacts = (state.status === 'cancelled' || state.status === 'failed') && Boolean(state.artifacts);
+  const hasRunningDataPreview =
+    state.status !== 'complete'
+    && state.status !== 'failed'
+    && state.status !== 'cancelled'
+    && Boolean(state.artifacts?.files.some(file => file.exists && (
+      file.name === 'curation_train' || file.name === 'curation_val' || file.name === 'curation_test'
+    )));
 
   return (
     <div style={{ minHeight: '100vh' }}>
@@ -480,6 +488,23 @@ export default function Dashboard({ state, onReset, onCancel }: Props) {
 
         {/* Activity log */}
         <ActivityLog logs={state.logs} />
+
+        {hasRunningDataPreview && (
+          <section
+            style={{
+              background: 'var(--bg-surface)',
+              border: '0.5px solid var(--accent)',
+              borderRadius: 'var(--radius)',
+              padding: '1.25rem',
+              marginBottom: '1.5rem',
+            }}
+          >
+            <FinalizedDataPanel
+              state={state}
+              subtitle="Curation has finalized the training data. Training and AutoResearch can continue while you inspect it now."
+            />
+          </section>
+        )}
 
         {/* Final results */}
         {state.status === 'complete' && (

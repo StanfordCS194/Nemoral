@@ -9,6 +9,11 @@ from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 from src.data_generator.mode_c.offline import mode_c_offline
+from src.data_generator.mode_c.task_hints import (
+    classification_task,
+    derive_expected_labels,
+    expected_label_instruction,
+)
 from src.types import DataSchema, OrchestrationConfig, RawData, ValidationReport
 
 DEFAULT_TEACHER_MODEL = "claude-haiku-4-5-20251001"
@@ -82,12 +87,15 @@ def infer_schema_without_teacher(config: OrchestrationConfig | Mapping[str, Any]
     task_type = _task_type(config)
     data_format = _data_format(config)
 
+    expected_labels = derive_expected_labels(config)
+
     if "classification" in task_type:
-        output_format = "one of: relevant, not_relevant"
+        labels = expected_labels or ["relevant", "not_relevant"]
+        output_format = f"one of: {', '.join(labels)}"
         output_description = (
             "A short class label indicating whether the input matches the task."
         )
-        example_output = "relevant"
+        example_output = labels[0]
     elif task_type in {"seq2seq", "summarization", "translation"}:
         output_format = "natural language answer"
         output_description = "A concise target response for the requested transformation."
@@ -653,13 +661,20 @@ def _coerce_generated_record(record: Mapping[str, Any], schema: DataSchema) -> d
     return {
         "id": str(record.get("id", "")).strip() or None,
         "source": str(record.get("source", "mode_c_synthetic")),
-        "synthetic": True,
+        "synthetic": bool(record.get("synthetic", True)),
         "task_type": str(record.get("task_type", "")) or "custom",
         "bucket": str(record.get("bucket", "")) or "unbucketed",
         "difficulty": str(record.get("difficulty", "")) or "medium",
         "input": input_text,
         "output": output_text,
         "messages": normalized_messages,
+        "source_id": str(record.get("source_id", "")).strip() or None,
+        "source_type": str(record.get("source_type", "")).strip() or None,
+        "url": str(record.get("url", "")).strip() or None,
+        "domain": str(record.get("domain", "")).strip() or None,
+        "title": str(record.get("title", "")).strip() or None,
+        "query": str(record.get("query", "")).strip() or None,
+        "metadata": dict(record.get("metadata") or {}),
         "schema": {
             "input_format": schema["input_format"],
             "output_format": schema["output_format"],
@@ -683,10 +698,20 @@ def _normalize_messages(messages: Sequence[Any]) -> list[dict[str, str]]:
 
 
 def _schema_prompt(config: Mapping[str, Any]) -> str:
+    labels = derive_expected_labels(config)
+    label_hint = ""
+    if labels:
+        label_hint = (
+            "\nExpected labels:\n"
+            f"{json.dumps(labels)}\n"
+            "If this is a classification task, preserve these exact labels in "
+            "output_format and example_pair.\n"
+        )
     return f"""Infer a supervised fine-tuning data schema for this ML task.
 
 Orchestration config:
 {json.dumps(config, indent=2)}
+{label_hint}
 
 Return this JSON object:
 {{
@@ -704,6 +729,7 @@ def _batch_prompt(
     count: int,
     config: Mapping[str, Any],
 ) -> str:
+    label_rule = expected_label_instruction(_schema_labels(schema))
     return f"""Generate {count} supervised fine-tuning examples.
 
 Task prompt:
@@ -720,6 +746,7 @@ Rules:
 - Each object must have "input", "output", "messages", "difficulty", and "tags".
 - "messages" must contain one user message and one assistant message.
 - Keep examples diverse and avoid duplicates.
+- {label_rule if label_rule else "Make the outputs satisfy the target schema exactly."}
 - Do not include unsafe private data, real personal information, or markdown fences.
 
 Example object:
@@ -779,7 +806,7 @@ def _coerce_schema(parsed: Mapping[str, Any], config: Mapping[str, Any]) -> Data
     example_pair = parsed.get("example_pair")
     if not isinstance(example_pair, Mapping):
         example_pair = fallback["example_pair"]
-    return {
+    coerced = {
         "input_format": _field_or_fallback(parsed, "input_format", fallback),
         "output_format": _field_or_fallback(parsed, "output_format", fallback),
         "input_description": _field_or_fallback(parsed, "input_description", fallback),
@@ -789,6 +816,13 @@ def _coerce_schema(parsed: Mapping[str, Any], config: Mapping[str, Any]) -> Data
             "output": str(example_pair.get("output") or fallback["example_pair"]["output"]),
         },
     }
+    expected_labels = derive_expected_labels(config)
+    if classification_task(config) and expected_labels:
+        coerced["output_format"] = f"one of: {', '.join(expected_labels)}"
+        current_output = str(coerced["example_pair"].get("output") or "").strip().lower().replace(" ", "_")
+        if current_output not in expected_labels:
+            coerced["example_pair"]["output"] = expected_labels[0]
+    return coerced
 
 
 def _field_or_fallback(

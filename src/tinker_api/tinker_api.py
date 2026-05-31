@@ -122,6 +122,19 @@ def create_lora_training_client(
         raise TinkerAPIError(str(exc)) from exc
 
 
+def create_sampling_client(
+    service_client: Any,
+    model_path: str,
+) -> Any:
+    """Creates a SamplingClient from a saved sampler checkpoint path."""
+    _require_live_tinker_allowed("create_sampling_client")
+    _require_tinker()
+    try:
+        return service_client.create_sampling_client(model_path=model_path)
+    except Exception as exc:
+        raise TinkerAPIError(str(exc)) from exc
+
+
 # ── Tokenisation helpers ───────────────────────────────────────────────────────
 
 def get_tokenizer(training_client: Any) -> Any:
@@ -274,8 +287,38 @@ def sample(
             num_samples=num_samples,
             sampling_params=sampling_params,
         )
-        return [list(r.tokens) for r in result.samples]
+        if hasattr(result, "result") and callable(result.result):
+            result = result.result()
+        sequences = getattr(result, "sequences", None) or getattr(result, "samples", None) or []
+        return [list(getattr(sequence, "tokens", [])) for sequence in sequences]
     except Exception as exc:
+        raise TinkerAPIError(str(exc)) from exc
+
+
+def sample_text(
+    sampling_client: Any,
+    prompt_text: str,
+    *,
+    num_samples: int = 1,
+    max_new_tokens: int = 128,
+    temperature: float = 1.0,
+) -> list[str]:
+    """Runs inference directly from text using the sampling client's tokenizer."""
+    _require_live_tinker_allowed("sample_text")
+    try:
+        tokenizer = sampling_client.get_tokenizer()
+        prompt_tokens = tokenizer.encode(prompt_text)
+        outputs = sample(
+            sampling_client,
+            prompt_tokens=list(prompt_tokens),
+            num_samples=num_samples,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+        )
+        return [tokenizer.decode(tokens).strip() for tokens in outputs]
+    except Exception as exc:
+        if isinstance(exc, TinkerAPIError):
+            raise
         raise TinkerAPIError(str(exc)) from exc
 
 

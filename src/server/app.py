@@ -39,10 +39,18 @@ from src.server.schemas import (
     RunArtifactsView,
     RunProvenanceView,
     RunCreated,
+    RunInferenceRequest,
+    RunInferenceResponse,
     RunRequest,
     RunState,
 )
-from src.tinker_api.tinker_api import cancel_job
+from src.tinker_api.tinker_api import (
+    TinkerAPIError,
+    cancel_job,
+    create_sampling_client,
+    create_service_client,
+    sample_text,
+)
 
 
 STAGE_LABELS = [
@@ -93,6 +101,50 @@ DATA_GENERATOR_ARTIFACT_DEFINITIONS = {
         "text/markdown",
     ),
 }
+DATA_CURATION_ARTIFACT_DEFINITIONS = {
+    "curation_manifest": (
+        "Curation Manifest",
+        "manifest",
+        "manifest.json",
+        "application/json",
+    ),
+    "curation_human_readable": (
+        "Curation Summary",
+        "human_readable",
+        "human_readable.md",
+        "text/markdown",
+    ),
+    "curation_result": (
+        "Curation Result",
+        "result",
+        "result.json",
+        "application/json",
+    ),
+    "curation_train": (
+        "Curated Train Split",
+        "train",
+        "train.jsonl",
+        "application/x-ndjson",
+    ),
+    "curation_val": (
+        "Curated Val Split",
+        "val",
+        "val.jsonl",
+        "application/x-ndjson",
+    ),
+    "curation_test": (
+        "Curated Test Split",
+        "test",
+        "test.jsonl",
+        "application/x-ndjson",
+    ),
+    "curation_summary": (
+        "Curation Metrics Summary",
+        "summary",
+        "summary.json",
+        "application/json",
+    ),
+}
 LOCAL_DEV_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 
 
@@ -123,15 +175,6 @@ app.add_middleware(
 _STATIC_DIR = Path(__file__).parent.parent.parent / "static"
 if _STATIC_DIR.is_dir():
     app.mount("/assets", StaticFiles(directory=str(_STATIC_DIR / "assets")), name="assets")
-
-    @app.get("/", response_class=HTMLResponse)
-    @app.get("/{full_path:path}", response_class=HTMLResponse)
-    def serve_frontend(full_path: str = "") -> HTMLResponse:
-        # Don't intercept API routes
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404)
-        index = _STATIC_DIR / "index.html"
-        return HTMLResponse(content=index.read_text(), status_code=200)
 
 
 @dataclass
@@ -547,11 +590,17 @@ def _refresh_record_from_files(record: _RunRecord) -> None:
     latest_experiment = _latest_experiment_dir(record)
     artifact_experiment = _latest_artifact_experiment_dir(record)
     _refresh_stage_from_files(record, latest_experiment)
-    if artifact_experiment and record.result is None:
+    if record.result is None:
+        has_data_artifacts = bool(_data_generator_artifact_paths(record)) or bool(
+            _data_curation_artifact_paths(record)
+        )
+    else:
+        has_data_artifacts = False
+    if record.result is None and (artifact_experiment or has_data_artifacts):
         record.artifacts = _artifacts_from_result(
             record,
             {
-                "weights_path": str(artifact_experiment),
+                "weights_path": str(artifact_experiment) if artifact_experiment else None,
                 "research_diary_path": str(diary_path) if diary_path.exists() else None,
             },
         )
@@ -693,6 +742,69 @@ def _data_generator_artifact_paths(record: _RunRecord) -> dict[str, Path]:
     return paths
 
 
+def _latest_data_curation_manifest(record: _RunRecord) -> tuple[dict[str, Any] | None, Path | None]:
+    latest = _read_json_if_exists(record.output_dir / "data_curation" / "latest_run.json")
+    if not latest:
+        return None, None
+
+    manifest_path = _resolve_reported_path(record, latest.get("manifest_path"))
+    if (
+        not _is_run_artifact_path(record, manifest_path)
+        or manifest_path is None
+        or manifest_path.name != "manifest.json"
+    ):
+        return None, None
+    return _read_json_if_exists(manifest_path), manifest_path
+
+
+def _data_curation_artifact_dir(
+    record: _RunRecord,
+    manifest_path: Path,
+) -> Path | None:
+    artifact_dir = manifest_path.parent
+    return artifact_dir if _is_run_artifact_dir(record, artifact_dir) else None
+
+
+def _data_curation_artifact_paths(record: _RunRecord, result: dict[str, Any] | None = None) -> dict[str, Path]:
+    manifest, manifest_path = _latest_data_curation_manifest(record)
+    artifact_dir: Path | None = None
+    if manifest_path is not None:
+        artifact_dir = _data_curation_artifact_dir(record, manifest_path)
+
+    result_paths: dict[str, str] = {}
+    if isinstance(result, dict):
+        data_curation = result.get("data_curation")
+        if isinstance(data_curation, dict):
+            artifact_paths = data_curation.get("artifact_paths")
+            if isinstance(artifact_paths, dict):
+                result_paths = {
+                    key: str(value)
+                    for key, value in artifact_paths.items()
+                    if isinstance(value, str)
+                }
+
+    paths: dict[str, Path] = {}
+    if manifest_path is not None:
+        paths["curation_manifest"] = manifest_path
+
+    for name, (_, manifest_key, filename, _) in DATA_CURATION_ARTIFACT_DEFINITIONS.items():
+        if name == "curation_manifest":
+            continue
+        reported = result_paths.get(manifest_key)
+        path = _resolve_reported_path(record, reported) if reported else (
+            artifact_dir / filename if artifact_dir else None
+        )
+        if (
+            _is_run_artifact_path(record, path)
+            and path is not None
+            and path.name == filename
+            and (artifact_dir is None or _path_is_within(path, artifact_dir))
+        ):
+            paths[name] = path
+
+    return paths
+
+
 def _artifacts_from_result(record: _RunRecord, result: dict[str, Any]) -> RunArtifactsView:
     model_path = _resolve_reported_path(record, result.get("weights_path"))
     diary_path = _resolve_reported_path(record, result.get("research_diary_path"))
@@ -724,6 +836,24 @@ def _artifacts_from_result(record: _RunRecord, result: dict[str, Any]) -> RunArt
     if data_paths:
         for name, (label, _, _, content_type) in DATA_GENERATOR_ARTIFACT_DEFINITIONS.items():
             path = data_paths.get(name)
+            downloadable = _is_run_artifact_path(record, path)
+            view = _artifact_view(
+                run_id=record.run_id,
+                name=name,
+                label=label,
+                path=path,
+                content_type=content_type,
+                downloadable=downloadable,
+            )
+            files.append(view)
+            if downloadable and path is not None:
+                artifact_paths[name] = path
+                artifact_content_types[name] = content_type
+
+    curation_paths = _data_curation_artifact_paths(record, result)
+    if curation_paths:
+        for name, (label, _, _, content_type) in DATA_CURATION_ARTIFACT_DEFINITIONS.items():
+            path = curation_paths.get(name)
             downloadable = _is_run_artifact_path(record, path)
             view = _artifact_view(
                 run_id=record.run_id,
@@ -940,6 +1070,86 @@ def _store_manager_result(record: _RunRecord, result: dict[str, Any]) -> None:
         _append_log(record, "Manager", "Training pipeline complete", "success")
 
 
+def _run_inference_prompt(
+    text: str,
+    schema: dict[str, Any] | None,
+) -> tuple[str, list[str], str | None]:
+    task_type = str((schema or {}).get("task_type") or "").strip() or None
+    label_space = (schema or {}).get("label_space")
+    labels = [str(label).strip() for label in label_space] if isinstance(label_space, list) else []
+    labels = [label for label in labels if label]
+    if task_type and "classification" in task_type and labels:
+        prompt = (
+            "You are a classifier. Respond with only one label from this exact set: "
+            f"{', '.join(labels)}.\n\n"
+            f"Text:\n{text}\n\n"
+            "Label:"
+        )
+        return prompt, labels, task_type
+    prompt = text
+    return prompt, labels, task_type
+
+
+def _normalize_prediction_label(output_text: str, labels: list[str]) -> str | None:
+    candidate = output_text.strip()
+    if not candidate or not labels:
+        return None
+    lowered = candidate.lower()
+    for label in labels:
+        if lowered == label.lower():
+            return label
+    for label in labels:
+        if lowered.startswith(label.lower()):
+            return label
+    return None
+
+
+def _infer_from_record(
+    record: _RunRecord,
+    request: RunInferenceRequest,
+) -> RunInferenceResponse:
+    manifest, _ = _latest_tinker_manifest(record)
+    if not manifest:
+        raise HTTPException(status_code=409, detail="training manifest is not available for this run")
+
+    checkpoints = manifest.get("checkpoints")
+    sampler_path = checkpoints.get("sampler_path") if isinstance(checkpoints, dict) else None
+    if not isinstance(sampler_path, str) or not sampler_path.strip():
+        raise HTTPException(status_code=409, detail="final sampler checkpoint is not available for this run")
+    if sampler_path.startswith("dry-run://"):
+        raise HTTPException(status_code=409, detail="live inference is unavailable for dry-run checkpoints")
+
+    curation_manifest, _ = _latest_data_curation_manifest(record)
+    schema = curation_manifest.get("schema") if isinstance(curation_manifest, dict) else None
+    schema = schema if isinstance(schema, dict) else None
+    prompt_used, labels, task_type = _run_inference_prompt(request.text, schema)
+
+    try:
+        service_client = create_service_client()
+        sampling_client = create_sampling_client(service_client, sampler_path)
+        outputs = sample_text(
+            sampling_client,
+            prompt_used,
+            num_samples=1,
+            max_new_tokens=request.maxNewTokens,
+            temperature=request.temperature,
+        )
+    except TinkerAPIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    output_text = outputs[0] if outputs else ""
+    return RunInferenceResponse(
+        run_id=record.run_id,
+        modelName=str(manifest.get("model_name") or "") or None,
+        samplerPath=sampler_path,
+        taskType=task_type,
+        labelSpace=labels,
+        promptUsed=prompt_used,
+        outputText=output_text,
+        predictedLabel=_normalize_prediction_label(output_text, labels),
+    )
+
+
 def _run_manager(record: _RunRecord) -> None:
     with _LOCK:
         _mark_stage(record, 0)
@@ -1049,6 +1259,18 @@ def cancel_run(run_id: str) -> RunState:
         return _to_state(record)
 
 
+@app.post("/api/runs/{run_id}/infer", response_model=RunInferenceResponse)
+def infer_run(run_id: str, request: RunInferenceRequest) -> RunInferenceResponse:
+    with _LOCK:
+        record = _RUNS.get(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        _refresh_record_from_files(record)
+        if record.status != "complete":
+            raise HTTPException(status_code=409, detail="run must be complete before inference is available")
+        return _infer_from_record(record, request)
+
+
 @app.get("/api/runs/{run_id}/artifacts/{artifact_name}")
 def get_run_artifact(run_id: str, artifact_name: str) -> FileResponse:
     with _LOCK:
@@ -1058,6 +1280,7 @@ def get_run_artifact(run_id: str, artifact_name: str) -> FileResponse:
         if (
             artifact_name not in ARTIFACT_DEFINITIONS
             and artifact_name not in DATA_GENERATOR_ARTIFACT_DEFINITIONS
+            and artifact_name not in DATA_CURATION_ARTIFACT_DEFINITIONS
         ):
             raise HTTPException(status_code=404, detail="artifact not found")
         _refresh_record_from_files(record)
@@ -1072,3 +1295,13 @@ def get_run_artifact(run_id: str, artifact_name: str) -> FileResponse:
 def _reset_runs_for_tests() -> None:
     with _LOCK:
         _RUNS.clear()
+
+
+if _STATIC_DIR.is_dir():
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/{full_path:path}", response_class=HTMLResponse)
+    def serve_frontend(full_path: str = "") -> HTMLResponse:
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        index = _STATIC_DIR / "index.html"
+        return HTMLResponse(content=index.read_text(encoding="utf-8"), status_code=200)

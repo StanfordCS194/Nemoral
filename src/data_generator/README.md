@@ -117,6 +117,52 @@ This file is what the data curation sub-agent reads for:
 - real structured-example extraction
 - interpretable dataset artifact writing
 
+For frontend-backed app runs, the same kind of handoff is written under:
+
+- `outputs/api-runs/<run-id>/data_generator/artifacts/raw_handoff_data.json`
+
+## Source Provenance And Tavily
+
+Mode C web acquisition is still using Tavily-backed search plus page crawling and extraction.
+
+The most important provenance artifact is:
+
+- `source_human_readable.md`
+
+For app runs, that file lives at:
+
+- `outputs/api-runs/<run-id>/data_generator/artifacts/source_human_readable.md`
+
+It shows:
+
+- the exact search queries
+- how many Tavily/web results were returned
+- how many pages were crawled and extracted
+- each source URL
+- each source domain
+- each source title
+- the originating query
+- a content preview
+
+This is the best way to answer “where did the data come from?” for Mode C.
+
+The handoff JSON also stores run-level provenance in `curation_payload.format_meta`, including:
+
+- `mode_c_backend`
+- `web_plan`
+- `num_search_results`
+- `num_pages_crawled`
+
+The structured examples now also preserve row-level provenance fields when available, such as:
+
+- `source_id`
+- `source_type`
+- `url`
+- `domain`
+- `title`
+- `query`
+- source provider metadata
+
 ## Live LLM Setup For Sub-Agent 2
 
 The current live setup uses an open-weight model served on Modal:
@@ -180,6 +226,8 @@ The default live output directory is:
 Inside that directory, open:
 
 - `manifest.json`
+- `human_readable.md`
+- `result.json`
 - `train.jsonl`
 - `val.jsonl`
 - `test.jsonl`
@@ -196,6 +244,70 @@ The row format is intentionally interpretable and includes:
 - `source_locator`
 - `source_kind`
 - `metadata`
+
+The finalized data for frontend/API-backed runs is written under:
+
+- `outputs/api-runs/<run-id>/data_curation/artifacts/`
+
+That is the exact dataset the training stage uses.
+
+## How The Training Run Uses The Finalized Data
+
+The pipeline is:
+
+1. DataGen gathers source material and writes a handoff.
+2. DataCuration converts that handoff into finalized `train.jsonl`, `val.jsonl`, and `test.jsonl`.
+3. Training uses those finalized curation artifacts directly.
+
+So if you want to inspect the actual training data, open:
+
+- `outputs/api-runs/<run-id>/data_curation/artifacts/train.jsonl`
+- `outputs/api-runs/<run-id>/data_curation/artifacts/val.jsonl`
+- `outputs/api-runs/<run-id>/data_curation/artifacts/test.jsonl`
+
+Useful commands:
+
+```bash
+sed -n '1,5p' outputs/api-runs/<run-id>/data_curation/artifacts/train.jsonl
+wc -l outputs/api-runs/<run-id>/data_curation/artifacts/*.jsonl
+```
+
+## Live Inference On The Final Model
+
+The frontend `Live Inference` panel does not call the data-curation LLM. It restores the final fine-tuned Tinker sampler from the completed training run.
+
+The backend does this by:
+
+1. reading the run’s training manifest
+2. loading `checkpoints.sampler_path`
+3. restoring a Tinker sampling client from that checkpoint
+4. sending your text through the fine-tuned model
+
+The relevant values shown in the app are:
+
+- base model name
+- final sampler checkpoint path
+- training state checkpoint path
+- exact inference prompt used
+
+For classification runs, the backend adds a small label-only instruction at inference time so the generative model returns one exact finalized label instead of free-form prose.
+
+The saved checkpoint references usually look like:
+
+- `tinker://.../weights/...-final-state`
+- `tinker://.../sampler_weights/...-final-sampler`
+
+That means the manifest is saved locally, while the actual checkpointed sampler/state is stored in Tinker’s system.
+
+## Frontend Interpretability
+
+The frontend now exposes the following as soon as they are available:
+
+- data-source report from DataGen
+- finalized train/val/test counts from DataCuration
+- sampled finalized rows before training completes
+- artifact links for manifests, summaries, and splits
+- final-model live inference details after training completes
 
 ## Quick Interpretation Tip
 

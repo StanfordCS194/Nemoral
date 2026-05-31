@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
@@ -12,11 +13,14 @@ from src.data_generator.mode_c.synthetic import (
     DEFAULT_TEACHER_MODEL,
     determine_data_schema,
     morph_to_standard,
+    _schema_labels,
     synthetic_quality_to_validation_report,
 )
+from src.data_generator.mode_c.task_hints import expected_label_instruction
 from src.types import DataSchema, OrchestrationConfig, RawData, ValidationReport
 
-DEFAULT_WEB_STRUCTURING_RECORDS = 24
+DEFAULT_WEB_STRUCTURING_RECORDS = 120
+DEFAULT_WEB_STRUCTURING_BATCH_SIZE = 8
 
 
 @dataclass(frozen=True)
@@ -68,7 +72,7 @@ def structure_web_sources_for_sft(
 
     target_records = _target_web_structuring_records(config, max_records)
     try:
-        records, repair_used = _request_teacher_records(
+        records, repair_used = _request_teacher_records_batched(
             client,
             config,
             schema,
@@ -140,6 +144,13 @@ def _target_web_structuring_records(
     return DEFAULT_WEB_STRUCTURING_RECORDS
 
 
+def _web_structuring_batch_size() -> int:
+    value = os.getenv("DATA_GENERATOR_WEB_STRUCTURING_BATCH_SIZE", "").strip()
+    if not value:
+        return DEFAULT_WEB_STRUCTURING_BATCH_SIZE
+    return _positive_int(value, DEFAULT_WEB_STRUCTURING_BATCH_SIZE)
+
+
 def _request_teacher_records(
     client: Any,
     config: Mapping[str, Any],
@@ -148,6 +159,7 @@ def _request_teacher_records(
     teacher_model: str,
     target_records: int,
 ) -> tuple[list[dict[str, Any]], bool]:
+    source_lookup = _build_source_lookup(source_pages)
     max_tokens = max(1600, min(target_records, len(source_pages) * 3) * 320)
     message = client.messages.create(
         model=teacher_model,
@@ -171,7 +183,7 @@ def _request_teacher_records(
     )
     text = _message_text(message)
     try:
-        return _coerce_teacher_records(_parse_json_array(text)), False
+        return _coerce_teacher_records(_parse_json_array(text), source_lookup), False
     except Exception as parse_exc:
         repaired = client.messages.create(
             model=teacher_model,
@@ -189,12 +201,53 @@ def _request_teacher_records(
             ],
         )
         try:
-            return _coerce_teacher_records(_parse_json_array(_message_text(repaired))), True
+            return _coerce_teacher_records(
+                _parse_json_array(_message_text(repaired)),
+                source_lookup,
+            ), True
         except Exception as repair_exc:
             raise ValueError(
                 "teacher response was not valid JSON and repair failed: "
                 f"{parse_exc}; repair error: {repair_exc}"
             ) from repair_exc
+
+
+def _request_teacher_records_batched(
+    client: Any,
+    config: Mapping[str, Any],
+    schema: DataSchema,
+    source_pages: Sequence[Mapping[str, Any]],
+    teacher_model: str,
+    target_records: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    batch_size = _web_structuring_batch_size()
+    batches = [
+        list(source_pages[index:index + batch_size])
+        for index in range(0, len(source_pages), batch_size)
+    ]
+    if not batches:
+        return [], False
+
+    combined: list[dict[str, Any]] = []
+    repair_used = False
+
+    for batch in batches:
+        proportional_target = math.ceil(target_records * len(batch) / max(1, len(source_pages)))
+        batch_target = min(target_records, max(6, proportional_target))
+        batch_records, batch_repair_used = _request_teacher_records(
+            client,
+            config,
+            schema,
+            batch,
+            teacher_model,
+            batch_target,
+        )
+        repair_used = repair_used or batch_repair_used
+        combined.extend(batch_records)
+        if len(combined) >= target_records:
+            break
+
+    return _dedupe_teacher_records(combined)[:target_records], repair_used
 
 
 def _positive_int(value: Any, default: int) -> int:
@@ -253,9 +306,20 @@ def _structuring_prompt(
                 "source_id": f"source_{index}",
                 "url": str(page.get("url") or ""),
                 "title": str(page.get("title") or ""),
+                "domain": str(page.get("domain") or ""),
+                "source_type": str(page.get("source_type") or "html"),
+                "query": str(page.get("query") or ""),
                 "excerpt": _page_excerpt(page)[:1800],
             }
         )
+
+    labels = _schema_labels(schema)
+    label_rule = expected_label_instruction(labels)
+    coverage_rule = (
+        f"Include examples covering each of these labels if the sources support them: {labels}."
+        if len(labels) >= 2
+        else ""
+    )
 
     return f"""Structure acquired web sources into supervised fine-tuning data.
 
@@ -273,7 +337,10 @@ Rules:
 - Each object must include "input", "output", and "messages".
 - "messages" must contain a user message and an assistant message.
 - The assistant target must satisfy the target schema exactly.
+- {label_rule if label_rule else "Follow the target schema labels exactly."}
+- {coverage_rule if coverage_rule else "Prefer diverse, source-grounded examples."}
 - Use only information supported by the provided source excerpts.
+- Every example must include the "source_id" for the primary supporting source.
 - Include "source_url" when a source URL supports the example.
 - If the sources are not useful for the task, return [].
 
@@ -285,27 +352,93 @@ Example object:
     {{"role": "user", "content": "task input grounded in a source excerpt"}},
     {{"role": "assistant", "content": "schema-compatible answer or label"}}
   ],
+  "source_id": "source_1",
   "source_url": "https://example.com/source"
 }}"""
 
 
-def _coerce_teacher_records(records: Sequence[Any]) -> list[dict[str, Any]]:
+def _build_source_lookup(source_pages: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    lookup: dict[str, dict[str, Any]] = {}
+    for index, page in enumerate(source_pages[:8], start=1):
+        source_id = f"source_{index}"
+        normalized = {
+            "source": str(page.get("source") or "web_page"),
+            "source_type": str(page.get("source_type") or "html"),
+            "url": str(page.get("url") or "").strip(),
+            "domain": str(page.get("domain") or "").strip(),
+            "title": str(page.get("title") or "").strip(),
+            "query": str(page.get("query") or "").strip(),
+            "snippet": str(page.get("snippet") or "").strip(),
+            "metadata": dict(page.get("metadata") or {}),
+        }
+        lookup[source_id] = normalized
+        url = normalized["url"]
+        if url:
+            lookup[url] = normalized
+    return lookup
+
+
+def _coerce_teacher_records(
+    records: Sequence[Any],
+    source_lookup: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     coerced: list[dict[str, Any]] = []
     for item in records:
         if not isinstance(item, Mapping):
             continue
         record = dict(item)
+        source_id = str(record.get("source_id") or "").strip()
         source_url = str(record.get("source_url") or record.get("url") or "").strip()
+        source_ref = source_lookup.get(source_id) or source_lookup.get(source_url) or {}
         metadata = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
         metadata = dict(metadata)
+        if source_id:
+            metadata["source_id"] = source_id
+            record["source_id"] = source_id
         if source_url:
             metadata["source_url"] = source_url
             record["url"] = source_url
-        record["source"] = "mode_c_web_structuring"
-        record["synthetic"] = True
+        elif source_ref.get("url"):
+            metadata["source_url"] = str(source_ref.get("url"))
+            record["url"] = str(source_ref.get("url"))
+        for key in ("source_type", "domain", "title", "query"):
+            if not str(record.get(key) or "").strip() and str(source_ref.get(key) or "").strip():
+                record[key] = str(source_ref.get(key))
+        if source_ref.get("metadata"):
+            metadata.setdefault("source_page_metadata", dict(source_ref.get("metadata") or {}))
+            provider = source_ref.get("metadata", {}).get("provider")
+            provider_score = source_ref.get("metadata", {}).get("provider_score")
+            if provider:
+                metadata["source_provider"] = str(provider)
+            if provider_score is not None:
+                metadata["source_provider_score"] = provider_score
+        record["source"] = str(source_ref.get("source") or "mode_c_web_structuring")
+        record["synthetic"] = False
         record["metadata"] = metadata
         coerced.append(record)
     return coerced
+
+
+def _dedupe_teacher_records(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in records:
+        try:
+            key = json.dumps(
+                {
+                    "input": item.get("input"),
+                    "output": item.get("output"),
+                },
+                sort_keys=True,
+                ensure_ascii=True,
+            )
+        except Exception:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(dict(item))
+    return deduped
 
 
 def _optional_anthropic_client() -> Any | None:
