@@ -1,4 +1,5 @@
-import { resolveApiHref } from '../api/runs';
+import { useState } from 'react';
+import { inferRun, resolveApiHref, type RunInferenceResponse } from '../api/runs';
 import type { TrainingState } from '../types';
 import {
   formatPrimaryMetric,
@@ -7,6 +8,7 @@ import {
   primaryMetricLabel,
   shortMetricLabel,
 } from '../utils/metricDisplay';
+import FinalizedDataPanel from './FinalizedDataPanel';
 import Tooltip from './Tooltip';
 
 interface Props {
@@ -27,6 +29,10 @@ const RESULT_TOOLTIPS: Record<string, { label: string; body: string }> = {
 type ResultTooltipKey = keyof typeof RESULT_TOOLTIPS;
 
 export default function FinalResults({ state, onReset }: Props) {
+  const [inferenceInput, setInferenceInput] = useState('');
+  const [inferenceResult, setInferenceResult] = useState<RunInferenceResponse | null>(null);
+  const [inferenceError, setInferenceError] = useState<string | null>(null);
+  const [isInferring, setIsInferring] = useState(false);
   const lastMetric = state.metrics[state.metrics.length - 1];
   const bestIter = state.iterations.find(i => i.status === 'KEPT') ?? state.iterations[0];
   const artifactFiles = state.artifacts?.files.filter(file => file.exists) ?? [];
@@ -37,6 +43,20 @@ export default function FinalResults({ state, onReset }: Props) {
   const finalScoreValue = bestIter ? iterationMetricValue(bestIter) : metricPointValue(lastMetric);
   const diaryArtifact = artifactFiles.find(file => file.name === 'diary' && file.downloadPath);
   const diaryHref = resolveApiHref(diaryArtifact?.downloadPath);
+  const hasInference = Boolean(state.runId && checkpointEntries.some(([key]) => key === 'sampler_path'));
+  const samplerPath = typeof state.artifacts?.checkpoints?.sampler_path === 'string'
+    ? state.artifacts.checkpoints.sampler_path
+    : null;
+  const statePath = typeof state.artifacts?.checkpoints?.state_path === 'string'
+    ? state.artifacts.checkpoints.state_path
+    : null;
+  const modelName = typeof checkpointEntries.find(([key]) => key === 'model_name')?.[1] === 'string'
+    ? String(checkpointEntries.find(([key]) => key === 'model_name')?.[1])
+    : null;
+  const trainingModelName = (state.result?.model_name as string | undefined)
+    ?? modelName
+    ?? state.artifacts?.modelPath
+    ?? null;
 
   const handleExportSnapshot = () => {
     const snapshot = {
@@ -82,6 +102,24 @@ export default function FinalResults({ state, onReset }: Props) {
     if (!value) return '—';
     if (value.length <= 72) return value;
     return `…${value.slice(-69)}`;
+  };
+
+  const handleRunInference = async () => {
+    if (!state.runId || !inferenceInput.trim()) return;
+    setIsInferring(true);
+    setInferenceError(null);
+    try {
+      const next = await inferRun(state.runId, {
+        text: inferenceInput.trim(),
+        maxNewTokens: 12,
+        temperature: 0,
+      });
+      setInferenceResult(next);
+    } catch (error) {
+      setInferenceError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsInferring(false);
+    }
   };
 
   return (
@@ -195,6 +233,151 @@ export default function FinalResults({ state, onReset }: Props) {
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      <FinalizedDataPanel
+        state={state}
+        subtitle="These are the actual finalized rows that trained the model."
+      />
+
+      {hasInference && (
+        <div
+          style={{
+            borderTop: '0.5px solid var(--border)',
+            paddingTop: '1rem',
+            marginBottom: '1.5rem',
+            textAlign: 'left',
+          }}
+        >
+          <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
+            Live Inference
+          </p>
+          <div
+            style={{
+              background: 'var(--bg-elevated)',
+              border: '0.5px solid var(--border)',
+              borderRadius: '6px',
+              padding: '0.75rem',
+              display: 'grid',
+              gap: '0.5rem',
+              marginBottom: '0.75rem',
+            }}
+          >
+            <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: 0, lineHeight: 1.5 }}>
+              This does not call the data-curation model. It restores the final fine-tuned Tinker sampler for this run and
+              performs a real forward generation pass against that saved checkpoint.
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: '0.75rem' }}>
+              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Base model</span>
+              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                {trainingModelName || 'Unknown'}
+              </code>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: '0.75rem' }}>
+              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Sampler checkpoint</span>
+              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                {samplerPath || 'Unavailable'}
+              </code>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: '0.75rem' }}>
+              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Training state</span>
+              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                {statePath || 'Unavailable'}
+              </code>
+            </div>
+            <p style={{ fontSize: '11px', color: 'var(--text-muted)', margin: 0, lineHeight: 1.5 }}>
+              For classification runs, the backend wraps your text with a small label-only instruction so the fine-tuned
+              model answers with one exact label from the finalized dataset instead of free-form prose.
+            </p>
+          </div>
+          <textarea
+            value={inferenceInput}
+            onChange={event => setInferenceInput(event.target.value)}
+            placeholder="Paste text here to run it through the final trained model."
+            style={{
+              width: '100%',
+              minHeight: '104px',
+              background: 'var(--bg-elevated)',
+              color: 'var(--text-primary)',
+              border: '0.5px solid var(--border)',
+              borderRadius: '6px',
+              padding: '0.75rem',
+              fontFamily: 'inherit',
+              fontSize: '13px',
+              resize: 'vertical',
+              boxSizing: 'border-box',
+            }}
+          />
+          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginTop: '0.75rem', marginBottom: '0.75rem' }}>
+            <button
+              onClick={() => void handleRunInference()}
+              disabled={isInferring || !inferenceInput.trim()}
+              style={{
+                padding: '0.5rem 1rem',
+                background: isInferring ? 'var(--bg-surface)' : 'var(--accent-dim)',
+                border: '0.5px solid var(--accent)',
+                borderRadius: '6px',
+                color: 'var(--accent)',
+                fontSize: '13px',
+                cursor: isInferring ? 'progress' : 'pointer',
+                fontFamily: 'inherit',
+              }}
+            >
+              {isInferring ? 'Running…' : 'Test Final Model'}
+            </button>
+            {inferenceResult?.labelSpace?.length ? (
+              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                Labels: {inferenceResult.labelSpace.join(', ')}
+              </span>
+            ) : null}
+          </div>
+          {inferenceError ? (
+            <p style={{ fontSize: '12px', color: 'var(--danger)', marginBottom: '0.75rem' }}>{inferenceError}</p>
+          ) : null}
+          {inferenceResult ? (
+            <div
+              style={{
+                background: 'var(--bg-elevated)',
+                border: '0.5px solid var(--border)',
+                borderRadius: '6px',
+                padding: '0.75rem',
+                display: 'grid',
+                gap: '0.5rem',
+              }}
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Prediction</span>
+                <code style={{ fontSize: '12px', color: 'var(--text-primary)', whiteSpace: 'pre-wrap' }}>
+                  {(inferenceResult.predictedLabel ?? inferenceResult.outputText) || '—'}
+                </code>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Model used</span>
+                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                  {inferenceResult.modelName || trainingModelName || 'Unknown'}
+                </code>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Sampler</span>
+                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                  {inferenceResult.samplerPath || samplerPath || 'Unavailable'}
+                </code>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Prompt used</span>
+                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                  {inferenceResult.promptUsed || '—'}
+                </code>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Raw output</span>
+                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                  {inferenceResult.outputText || '—'}
+                </code>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 

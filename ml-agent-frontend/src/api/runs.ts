@@ -11,6 +11,17 @@ export interface BackendRunState extends TrainingState {
   result?: Record<string, unknown> | null;
 }
 
+export interface RunInferenceResponse {
+  run_id: string;
+  modelName?: string | null;
+  samplerPath?: string | null;
+  taskType?: string | null;
+  labelSpace: string[];
+  promptUsed: string;
+  outputText: string;
+  predictedLabel?: string | null;
+}
+
 interface CreateRunRequest {
   prompt: string;
   budget: number;
@@ -115,5 +126,15 @@ export function getRun(runId: string): Promise<BackendRunState> {
 export function cancelRun(runId: string): Promise<BackendRunState> {
   return requestJson<BackendRunState>(`/runs/${runId}/cancel`, {
     method: 'POST',
+  });
+}
+
+export function inferRun(
+  runId: string,
+  request: { text: string; maxNewTokens?: number; temperature?: number }
+): Promise<RunInferenceResponse> {
+  return requestJson<RunInferenceResponse>(`/runs/${runId}/infer`, {
+    method: 'POST',
+    body: JSON.stringify(request),
   });
 }

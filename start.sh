@@ -19,11 +19,15 @@ if [ -z "$TINKER_API_KEY" ]; then
 fi
 
 # Activate venv
-if [ ! -d "venv" ]; then
-  echo "venv not found. Run ./setup.sh first."
+if [ -d ".venv" ]; then
+  VENV_DIR=".venv"
+elif [ -d "venv" ]; then
+  VENV_DIR="venv"
+else
+  echo "No virtualenv found. Create .venv or run ./setup.sh."
   exit 1
 fi
-source venv/bin/activate
+source "$VENV_DIR/bin/activate"
 
 echo "Starting backend on http://localhost:8000 ..."
 uvicorn src.server.app:app --host 0.0.0.0 --port 8000 &
