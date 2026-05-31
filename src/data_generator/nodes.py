@@ -170,25 +170,26 @@ def _expand_source_record(item: Any) -> list[dict[str, Any]]:
 
 
 def _normalize_single_record(mode: str, record: dict[str, Any], index: int) -> dict[str, Any]:
+    nested_metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     input_value = _coerce_primary_input(record)
     output_value = _coerce_primary_output(record)
     source_locator = _coerce_source_locator(record)
 
     metadata = {
         "mode": mode,
-        "source": record.get("source"),
+        "source": record.get("source") or nested_metadata.get("source"),
         "dataset_id": record.get("dataset_id"),
-        "source_type": record.get("source_type"),
+        "source_type": record.get("source_type") or nested_metadata.get("source_type"),
         "source_path": record.get("source_path") or record.get("path"),
-        "url": record.get("url"),
-        "title": record.get("title"),
+        "url": record.get("url") or nested_metadata.get("source_url") or nested_metadata.get("url"),
+        "title": record.get("title") or nested_metadata.get("title"),
         "split": record.get("split"),
-        "query": record.get("query"),
+        "query": record.get("query") or nested_metadata.get("query"),
         "note": record.get("note"),
-        "domain": record.get("domain"),
+        "domain": record.get("domain") or nested_metadata.get("domain"),
         "container_file_type": record.get("container_file_type"),
         "container_modality": record.get("container_modality"),
-        "metadata": record.get("metadata") if isinstance(record.get("metadata"), dict) else {},
+        "metadata": nested_metadata,
     }
 
     normalized = {
@@ -238,23 +239,35 @@ def _coerce_primary_output(record: dict[str, Any]) -> str:
 
 
 def _coerce_source_locator(record: dict[str, Any]) -> str:
+    nested_metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     for key in ("url", "source_path", "path", "source", "filename", "title"):
         value = record.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    for key in ("source_url", "url", "title", "domain"):
+        value = nested_metadata.get(key)
         if value is not None and str(value).strip():
             return str(value).strip()
     return "unknown"
 
 
 def _infer_source_kind(mode: str, record: dict[str, Any]) -> str:
+    nested_metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     if mode == "A":
         if record.get("path") or record.get("source_path"):
             return "local"
         return "local_structured"
     if mode == "B":
         return "hf_dataset"
-    if record.get("source_type"):
-        return str(record.get("source_type"))
-    return str(record.get("source") or "web")
+    if record.get("source_type") or nested_metadata.get("source_type"):
+        return str(record.get("source_type") or nested_metadata.get("source_type"))
+    if nested_metadata.get("source_page_metadata", {}).get("content_type") == "application/pdf":
+        return "pdf"
+    if nested_metadata.get("source_provider") == "tavily":
+        return "web"
+    if record.get("source") or nested_metadata.get("source"):
+        return str(record.get("source") or nested_metadata.get("source"))
+    return "web"
 
 
 def build_curation_human_readable_report(curation_payload: dict[str, Any]) -> str:
