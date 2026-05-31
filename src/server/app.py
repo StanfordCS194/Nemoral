@@ -50,6 +50,7 @@ from src.tinker_api.tinker_api import (
     cancel_job,
     create_sampling_client,
     create_service_client,
+    get_cumulative_spend,
     sample_text,
 )
 
@@ -581,6 +582,11 @@ def _refresh_record_from_files(record: _RunRecord) -> None:
         record.iterations = _iterations_from_diary(str(diary_path))
         record.cost_spent = max(record.cost_spent, _cost_from_diary(diary_path))
 
+    # Add live in-progress cost from active Tinker jobs (token ledger is in-process)
+    live_cost = sum(get_cumulative_spend(job_id) for job_id in record.active_tinker_jobs)
+    if live_cost > 0:
+        record.cost_spent = max(record.cost_spent, live_cost)
+
     metrics = _metrics_from_experiments(record)
     if metrics:
         record.metrics = metrics
@@ -1038,7 +1044,9 @@ def _store_manager_result(record: _RunRecord, result: dict[str, Any]) -> None:
     budget_skip_reason = _budget_preflight_skip_reason_from_result(record, result)
     terminal_status, terminal_reason = _selected_training_terminal_state(record, result)
     record.result = result
-    record.cost_spent = float((result.get("cost") or {}).get("total_usd") or 0.0)
+    result_cost = float((result.get("cost") or {}).get("total_usd") or 0.0)
+    # Keep the highest cost seen — don't overwrite live-tracked cost with a zero result
+    record.cost_spent = max(record.cost_spent, result_cost)
     metric = _metric_from_result(result)
     if not budget_skip_reason and not record.metrics:
         record.metrics = [metric] if metric else []
