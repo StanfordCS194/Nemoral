@@ -260,6 +260,7 @@ class ManagerState(TypedDict):
     interactive_data_prompt: NotRequired[bool]
     task_type_hint: NotRequired[str | None]
     task_reasoning: TaskReasoning | None
+    suggested_hf_datasets: NotRequired[list[str]]  # from HF dataset search agent
     config: OrchestrationConfig | None
     result: TrainedModel | None
 

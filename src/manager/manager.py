@@ -2,8 +2,8 @@
 Feature 0 — Manager Agent
 Owner: Sid Potti
 
-LangGraph StateGraph(ManagerState) with 4 linear nodes:
-  query_data_node → reason_node → build_config_node → orchestrate_node
+LangGraph StateGraph(ManagerState) with 5 linear nodes:
+  query_data_node → reason_node → search_datasets_node → build_config_node → orchestrate_node
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ _MANAGER_REASONER_ENV = "MANAGER_REASONER"
 def build_manager_graph():
     """Constructs and compiles the Manager LangGraph StateGraph. Called once at startup.
 
-    Graph: query_data → reason → build_config → orchestrate (linear, no branching)
+    Graph: query_data → reason → search_datasets → build_config → orchestrate (linear)
     """
     from langgraph.graph import StateGraph, END
 
@@ -39,12 +39,14 @@ def build_manager_graph():
 
     graph.add_node("query_data", query_data_node)
     graph.add_node("reason", reason_node)
+    graph.add_node("search_datasets", search_datasets_node)
     graph.add_node("build_config", build_config_node)
     graph.add_node("orchestrate", orchestrate_node)
 
     graph.set_entry_point("query_data")
     graph.add_edge("query_data", "reason")
-    graph.add_edge("reason", "build_config")
+    graph.add_edge("reason", "search_datasets")
+    graph.add_edge("search_datasets", "build_config")
     graph.add_edge("build_config", "orchestrate")
     graph.add_edge("orchestrate", END)
 
@@ -74,6 +76,7 @@ def invoke_manager_graph(
         "interactive_data_prompt": interactive_data_prompt,
         "task_type_hint": task_type_hint,
         "task_reasoning": None,
+        "suggested_hf_datasets": [],
         "config": None,
         "result": None,
     }
@@ -124,6 +127,54 @@ def reason_node(state: ManagerState) -> dict:
     return {"task_reasoning": reasoning}
 
 
+def search_datasets_node(state: ManagerState) -> dict:
+    """LangGraph node. Searches HuggingFace Hub for relevant datasets.
+
+    Skipped when the user already provided data (Mode A) or an explicit
+    HF dataset ID (already in data_path). Returns: { suggested_hf_datasets }.
+    """
+    from src.hf_dataset_search import search_hf_datasets
+    from src.observability.observability import log_event
+    from src.types import AgentName, LogLevel
+
+    raise_if_cancelled()
+
+    # Skip if user already has data or an explicit HF path
+    if state.get("has_data") or state.get("data_path"):
+        return {"suggested_hf_datasets": []}
+
+    prompt = state["prompt"]
+    task_type = (state.get("task_reasoning") or {}).get("task_type")
+
+    log_event(
+        AgentName.MANAGER,
+        LogLevel.INFO,
+        f"Searching HuggingFace for datasets matching: {prompt!r}",
+        {},
+    )
+
+    matches = search_hf_datasets(prompt, task_type=task_type, top_k=3)
+    dataset_ids = [m["id"] for m in matches]
+
+    if dataset_ids:
+        log_event(
+            AgentName.MANAGER,
+            LogLevel.INFO,
+            f"HF dataset search found: {dataset_ids}",
+            {"matches": matches},
+        )
+    else:
+        log_event(
+            AgentName.MANAGER,
+            LogLevel.INFO,
+            "HF dataset search returned no results — will use Mode C",
+            {},
+        )
+
+    raise_if_cancelled()
+    return {"suggested_hf_datasets": dataset_ids}
+
+
 def build_config_node(state: ManagerState) -> dict:
     """LangGraph node. Builds OrchestrationConfig and logs the decision. Returns: { config }."""
     raise_if_cancelled()
@@ -132,6 +183,7 @@ def build_config_node(state: ManagerState) -> dict:
         state["prompt"],
         state["budget"],
         state["has_data"],
+        suggested_hf_datasets=state.get("suggested_hf_datasets") or [],
     )
     log_decision(
         step="build_config",
@@ -452,9 +504,11 @@ def build_orchestration_config(
     prompt: str,
     budget: float,
     has_data: bool,
+    *,
+    suggested_hf_datasets: list[str] | None = None,
 ) -> OrchestrationConfig:
     """Assembles the OrchestrationConfig dict passed to all downstream agents."""
-    return OrchestrationConfig(
+    config = OrchestrationConfig(
         data=has_data,
         prompt=prompt,
         compute_budget=budget,
@@ -467,3 +521,7 @@ def build_orchestration_config(
             "notes": reasoning["notes"],
         },
     )
+    # Inject HF dataset IDs so DataGen's Mode B triggers automatically
+    if suggested_hf_datasets:
+        config["hf_dataset_ids"] = suggested_hf_datasets  # type: ignore[index]
+    return config
