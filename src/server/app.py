@@ -32,6 +32,7 @@ from src.runtime_context import (
 )
 from src.server.schemas import (
     ArtifactView,
+    DataPreviewView,
     IterationView,
     LogEntryView,
     MetricPoint,
@@ -195,6 +196,8 @@ class _RunRecord:
     error: str | None = None
     stages: list[PipelineStage] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    approval_event: threading.Event = field(default_factory=threading.Event)
+    data_preview: DataPreviewView | None = None
     active_tinker_jobs: set[str] = field(default_factory=set)
     worker_thread: threading.Thread | None = None
 
@@ -560,10 +563,8 @@ def _refresh_stage_from_files(record: _RunRecord, latest_experiment: Path | None
     stage = record.stage
     if (record.output_dir / "datasets" / "train_data.jsonl").exists():
         stage = max(stage, 2)
-    if (
-        (record.output_dir / "scripts" / "train.py").exists()
-        or (record.output_dir / "configs" / "current.json").exists()
-    ):
+    # Stage 3 = model selected / training starting (Tinker SDK path, no local train.py)
+    if (record.output_dir / "data_generator" / "latest_run.json").exists():
         stage = max(stage, 3)
     if latest_experiment and (
         (latest_experiment / "metrics.jsonl").exists()
@@ -1150,6 +1151,29 @@ def _infer_from_record(
     )
 
 
+def _build_data_preview(handoff: dict[str, Any]) -> DataPreviewView:
+    """Build a DataPreviewView from a DataGen handoff dict."""
+    mode = str(handoff.get("mode_used", "?"))
+    curation = handoff.get("curation_payload") or {}
+    records = curation.get("records") or []
+    record_count = curation.get("record_count") or len(records)
+    sample = records[:5] if isinstance(records, list) else []
+    schema_info = handoff.get("schema") or curation.get("schema") or {}
+    source_summary = (
+        handoff.get("curation_human_readable") or
+        f"Mode {mode} — {record_count} records"
+    )
+    if len(source_summary) > 300:
+        source_summary = source_summary[:300] + "…"
+    return DataPreviewView(
+        mode=mode,
+        record_count=int(record_count),
+        sample_records=sample,
+        schema_info=schema_info,
+        source_summary=source_summary,
+    )
+
+
 def _run_manager(record: _RunRecord) -> None:
     with _LOCK:
         _mark_stage(record, 0)
@@ -1163,20 +1187,102 @@ def _run_manager(record: _RunRecord) -> None:
             record.cancel_event,
             record.active_tinker_jobs,
         ):
+            from src.data_generator.graph import invoke_data_generator_graph
+            from src.manager.manager import (
+                build_orchestration_config,
+                reason_about_task,
+            )
+            from src.hf_dataset_search import search_hf_datasets
+
+            # ── Phase 1: reason + config ──────────────────────────────────
             raise_if_cancelled()
-            result = invoke_manager_graph(
+            has_data = bool(record.request.data_path)
+            task_hint = record.request.task_type
+            reasoning = reason_about_task(
                 record.request.prompt,
                 record.request.budget,
-                record.request.data_path,
-                task_type_hint=record.request.task_type,
+                has_data,
+                task_type_hint=task_hint,
+            )
+            suggested_hf: list[str] = []
+            if not has_data:
+                matches = search_hf_datasets(
+                    record.request.prompt,
+                    task_type=reasoning.get("task_type"),
+                    top_k=3,
+                )
+                suggested_hf = [m["dataset_id"] for m in matches]
+
+            config = build_orchestration_config(
+                record.request.prompt,
+                record.request.budget,
+                reasoning,
+                has_data=has_data,
+                suggested_hf_datasets=suggested_hf or None,
             )
             raise_if_cancelled()
+
+            # ── Phase 2: data generation ──────────────────────────────────
+            with _LOCK:
+                _mark_stage(record, 1)
+                _append_log(record, "DataGen", "Generating training data…")
+
+            handoff = invoke_data_generator_graph(config, record.request.data_path)
+            raise_if_cancelled()
+
+            # ── Pause for approval ────────────────────────────────────────
+            preview = _build_data_preview(handoff)
+            with _LOCK:
+                record.data_preview = preview
+                record.status = "awaiting_approval"
+                _mark_stage(record, 2)
+                _append_log(
+                    record, "Manager",
+                    f"Data ready — {preview.record_count} records (Mode {preview.mode}). Awaiting your approval."
+                )
+
+            while not record.approval_event.is_set():
+                if record.cancel_event.is_set():
+                    raise RunCancelled()
+                record.approval_event.wait(timeout=1.0)
+
+            raise_if_cancelled()
+
+            with _LOCK:
+                record.status = "running"
+                _append_log(record, "Manager", "Approved — starting training")
+
+            # ── Phase 3: decision engine + autoresearch ───────────────────
+            from src.manager.manager import orchestrate_node
+            from src.types import ManagerState
+
+            with _LOCK:
+                _mark_stage(record, 3)
+
+            fake_state: ManagerState = {
+                "prompt": record.request.prompt,
+                "budget": record.request.budget,
+                "data_path": record.request.data_path,
+                "has_data": has_data,
+                "interactive_data_prompt": False,
+                "task_type_hint": task_hint,
+                "task_reasoning": reasoning,
+                "suggested_hf_datasets": suggested_hf,
+                "config": config,
+                "result": None,
+            }
+            fake_state["_prefetched_handoff"] = handoff  # type: ignore[typeddict-unknown-key]
+
+            result_dict = orchestrate_node(fake_state)
+            result = result_dict.get("result") or {}
+            raise_if_cancelled()
+
     except RunCancelled:
         with _LOCK:
             _refresh_record_from_files(record)
             _mark_cancelled(record)
         return
-    except Exception as exc:  # surfaced to the browser as a failed run state
+    except Exception as exc:
         with _LOCK:
             _refresh_record_from_files(record)
             _fail_current_stage(record, str(exc))
@@ -1208,6 +1314,7 @@ def _to_state(record: _RunRecord) -> RunState:
         provenance=_provenance_for_record(record),
         result=record.result,
         error=record.error,
+        dataPreview=record.data_preview,
     )
 
 
@@ -1244,6 +1351,20 @@ def get_run(run_id: str) -> RunState:
         record = _RUNS.get(run_id)
         if record is None:
             raise HTTPException(status_code=404, detail="run not found")
+        _refresh_record_from_files(record)
+        return _to_state(record)
+
+
+@app.post("/api/runs/{run_id}/approve", response_model=RunState)
+def approve_run(run_id: str) -> RunState:
+    with _LOCK:
+        record = _RUNS.get(run_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        if record.status != "awaiting_approval":
+            raise HTTPException(status_code=409, detail="run is not awaiting approval")
+        record.status = "running"
+        record.approval_event.set()
         _refresh_record_from_files(record)
         return _to_state(record)
 

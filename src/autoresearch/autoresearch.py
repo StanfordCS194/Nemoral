@@ -281,7 +281,7 @@ def invoke_autoresearch_graph(
         "config": config,
         "cost_manager": cost_manager,
         "eval_suite": None,
-        "current_script": plan["training_script_path"],
+        "current_script": plan.get("dataset_path", ""),
         "current_config": _current_config_for_plan(plan, config),
         "current_patch": None,
         "last_description": None,
@@ -290,7 +290,7 @@ def invoke_autoresearch_graph(
         "baseline_score": None,
         "baseline_result": None,
         "best_score": None,
-        "best_script": plan["training_script_path"],
+        "best_script": plan.get("dataset_path", ""),
         "last_result": None,
         "last_score": None,
         "last_delta": None,
@@ -345,7 +345,7 @@ def init_node(state: AutoResearchState) -> dict:
 
     return {
         "eval_suite": eval_suite,
-        "current_script": state["plan"]["training_script_path"],
+        "current_script": state["plan"].get("dataset_path", ""),
         "current_config": _current_config_for_plan(state["plan"], state["config"]),
         "iteration": 0,
     }
@@ -432,7 +432,7 @@ def propose_node(state: AutoResearchState) -> dict:
     )
     return {
         # current_script keeps the training script path — it is never changed by PROPOSE.
-        "current_script": state["plan"]["training_script_path"],
+        "current_script": state["plan"].get("dataset_path", ""),
         # current_patch carries the JSON patch string so log_node can build a diary entry.
         "current_patch": hypothesis["patch"],
         # last_description carries Claude's human-readable explanation for the diary.
@@ -493,7 +493,7 @@ def revert_and_continue_node(state: AutoResearchState) -> dict:
     )
 
     return {
-        "current_script": state["plan"]["training_script_path"],
+        "current_script": state["plan"].get("dataset_path", ""),
         "original_content": None,
         "last_delta": None,  # signals early-stop path to log_node.
     }
@@ -571,7 +571,7 @@ def revert_node(state: AutoResearchState) -> dict:
         metadata={"iteration": state["iteration"] + 1, "streak": new_streak},
     )
     return {
-        "current_script": state["plan"]["training_script_path"],
+        "current_script": state["plan"].get("dataset_path", ""),
         "original_content": None,
         "no_improve_streak": new_streak,
     }
@@ -937,16 +937,14 @@ def _dataset_result_from_plan(plan: TrainingPlan) -> DatasetResult:
         dataset_path = str(
             dataset_meta.get("path")
             or plan.get("dataset_path")
-            or Path(plan["training_script_path"]).parent
+            or ""
         )
         dataset_format = str(dataset_meta.get("format") or "jsonl")
         train_size = max(0, int(dataset_meta.get("train_size") or 0))
         val_size = max(0, int(dataset_meta.get("val_size") or 0))
         test_size = max(0, int(dataset_meta.get("test_size") or 0))
     else:
-        dataset_path = plan.get("dataset_path") or str(
-            Path(plan["training_script_path"]).parent
-        )
+        dataset_path = plan.get("dataset_path") or ""
         dataset_format = "jsonl"
         train_size = 0
         val_size = 0

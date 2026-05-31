@@ -209,8 +209,14 @@ def orchestrate_node(state: ManagerState) -> dict:
 
     # ── 1. Data acquisition ──────────────────────────────────────────────────
     raise_if_cancelled()
-    log_event(AgentName.MANAGER, LogLevel.INFO, "Starting DataGen sub-agent", {})
-    handoff = invoke_data_generator_graph(config, state.get("data_path"))
+    # Accept a pre-fetched handoff from the server's staged approval flow so
+    # data generation isn't run a second time after the user approves.
+    if "_prefetched_handoff" in state:
+        handoff = state["_prefetched_handoff"]  # type: ignore[typeddict-item]
+        log_event(AgentName.MANAGER, LogLevel.INFO, "Using pre-fetched DataGen handoff", {})
+    else:
+        log_event(AgentName.MANAGER, LogLevel.INFO, "Starting DataGen sub-agent", {})
+        handoff = invoke_data_generator_graph(config, state.get("data_path"))
     raise_if_cancelled()
     log_event(AgentName.MANAGER, LogLevel.INFO, "Starting DataCuration sub-agent", {})
     dataset_result = invoke_data_curation_graph(handoff)

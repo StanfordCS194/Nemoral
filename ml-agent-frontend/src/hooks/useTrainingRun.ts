@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { cancelRun, createRun, getRun, type BackendRunState } from '../api/runs';
+import { approveRun, cancelRun, createRun, getRun, type BackendRunState } from '../api/runs';
 import type { PipelineStage, StartTraining, StageStatus, TaskType, TrainingState } from '../types';
 
 function makeInitialState(): TrainingState {

@@ -2,7 +2,7 @@ export type StageStatus = 'pending' | 'in-progress' | 'complete' | 'failed' | 'c
 export type TaskType = 'classification' | 'regression' | 'fine-tuning';
 export type LogType = 'default' | 'success' | 'warning' | 'error';
 export type IterationStatus = 'KEPT' | 'REVERTED' | 'PENDING';
-export type RunStatus = 'idle' | 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
+export type RunStatus = 'idle' | 'running' | 'awaiting_approval' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
 export type SkillLevel = 'beginner' | 'intermediate' | 'expert';
 
 export interface SearchCoord {
@@ -70,6 +70,7 @@ export interface Iteration {
   primaryMetricLabel?: string | null;
   searchCoord?: SearchCoord;
   status: IterationStatus;
+  searchCoord?: { lr: number; loraRank: number } | null;
 }
 
 export interface LogEntry {
@@ -125,4 +126,40 @@ export interface TrainingState {
   result?: Record<string, unknown> | null;
   error?: string | null;
   runId?: string;
+  dataPreview?: DataPreviewInfo | null;
 }
+export type SkillLevel = 'beginner' | 'intermediate' | 'expert';
+
+export interface ModelPlan {
+  approach: 'fine-tune-lora' | 'pretrain' | 'full-finetune';
+  baseModel: string;
+  estimatedCost: number;
+  reasoning: string[];
+  hyperparams: Record<string, string | number | boolean>;
+}
+
+export interface DataPreview {
+  source: 'huggingface' | 'scraped' | 'synthetic';
+  datasetName: string;
+  totalSamples: number;
+  splits: { train: number; val: number; test: number };
+  columns: string[];
+  samples: Record<string, unknown>[];
+  classDistribution?: Record<string, number> | null;
+  reasoning: string[];
+  syntheticDetails?: {
+    diversityScore: number;
+    validationsPassed: number;
+    validationsTotal: number;
+    generationPrompt: string;
+  } | null;
+}
+
+export interface DataPreviewInfo {
+  mode: string;
+  record_count: number;
+  sample_records: Record<string, unknown>[];
+  schema_info: Record<string, unknown>;
+  source_summary: string;
+}
+

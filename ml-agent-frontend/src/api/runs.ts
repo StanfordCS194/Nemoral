@@ -129,6 +129,12 @@ export function cancelRun(runId: string): Promise<BackendRunState> {
   });
 }
 
+export function approveRun(runId: string): Promise<BackendRunState> {
+  return requestJson<BackendRunState>(`/runs/${runId}/approve`, {
+    method: 'POST',
+  });
+}
+
 export function inferRun(
   runId: string,
   request: { text: string; maxNewTokens?: number; temperature?: number }

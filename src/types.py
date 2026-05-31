@@ -138,17 +138,13 @@ class CostEstimate(TypedDict):
     confidence: str  # 'low' | 'medium' | 'high'
 
 
-class _TrainingPlanRequired(TypedDict):
+class TrainingPlan(TypedDict, total=False):
     strategy: str           # 'fine-tune' | 'pre-train'
     base_model: str | None
     lora_config: LoRAConfig | None
     estimated_cost: float
     estimated_time_min: int
-    training_script_path: str
     eval_metric: str
-
-
-class TrainingPlan(_TrainingPlanRequired, total=False):
     backend: str            # 'tinker_sft' for the SDK-native Tinker v1 path
     dataset_path: str       # Local JSONL path consumed by the Tinker SFT runner
     dataset: StandardDataset  # Aggregate dataset metadata, including split counts

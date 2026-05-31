@@ -97,9 +97,17 @@ class RunProvenanceView(BaseModel):
     evidence: list[str] = Field(default_factory=list)
 
 
+
+class DataPreviewView(BaseModel):
+    mode: str
+    record_count: int
+    sample_records: list[dict[str, Any]] = Field(default_factory=list)
+    schema_info: dict[str, Any] = Field(default_factory=dict)
+    source_summary: str = ""
+
 class RunState(BaseModel):
     run_id: str
-    status: Literal["running", "cancelling", "cancelled", "complete", "failed"]
+    status: Literal["running", "awaiting_approval", "cancelling", "cancelled", "complete", "failed"]
     stage: int
     prompt: str
     budget: float
@@ -114,3 +122,4 @@ class RunState(BaseModel):
     provenance: RunProvenanceView = Field(default_factory=RunProvenanceView)
     result: dict[str, Any] | None = None
     error: str | None = None
+    dataPreview: DataPreviewView | None = None

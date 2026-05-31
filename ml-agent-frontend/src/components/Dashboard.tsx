@@ -19,6 +19,7 @@ interface Props {
   state: TrainingState;
   onReset: () => void;
   onCancel: () => void;
+  onApprove: () => void;
 }
 
 const headerStyle: React.CSSProperties = {
@@ -39,9 +40,11 @@ function StatusDot({ status }: { status: TrainingState['status'] }) {
       ? 'var(--success)'
       : status === 'failed'
         ? 'var(--danger)'
-        : status === 'running' || status === 'cancelling'
-          ? 'var(--accent)'
-          : 'var(--text-muted)';
+        : status === 'awaiting_approval'
+          ? 'var(--warning)'
+          : status === 'running' || status === 'cancelling'
+            ? 'var(--accent)'
+            : 'var(--text-muted)';
   const label =
     status === 'complete'
       ? 'COMPLETE'
@@ -51,9 +54,11 @@ function StatusDot({ status }: { status: TrainingState['status'] }) {
           ? 'CANCELLED'
           : status === 'cancelling'
             ? 'CANCELLING'
-            : status === 'running'
-          ? 'RUNNING'
-          : 'IDLE';
+            : status === 'awaiting_approval'
+              ? 'AWAITING APPROVAL'
+              : status === 'running'
+                ? 'RUNNING'
+                : 'IDLE';
 
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
@@ -307,8 +312,89 @@ function TerminalArtifacts({ state, onReset }: Props) {
   );
 }
 
-export default function Dashboard({ state, onReset, onCancel }: Props) {
-  const canCancel = state.status === 'running' || state.status === 'cancelling';
+
+function DataApprovalPanel({ state, onApprove, onCancel }: { state: TrainingState; onApprove: () => void; onCancel: () => void }) {
+  const preview = state.dataPreview;
+  const cols = preview?.sample_records?.[0] ? Object.keys(preview.sample_records[0]) : [];
+
+  return (
+    <section style={{
+      background: 'var(--bg-surface)',
+      border: '0.5px solid var(--accent)',
+      borderRadius: 'var(--radius)',
+      padding: '1.25rem',
+      marginBottom: '1.5rem',
+    }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '1rem', marginBottom: '1rem' }}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '4px' }}>
+            <h2 style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)' }}>Data Preview</h2>
+            <span style={{ fontSize: '10px', fontWeight: 600, letterSpacing: '0.08em', padding: '2px 7px', borderRadius: '4px', background: 'var(--accent-dim)', color: 'var(--accent)', border: '0.5px solid var(--accent)' }}>
+              AWAITING APPROVAL
+            </span>
+          </div>
+          <p style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+            Review the generated dataset before training starts.
+          </p>
+        </div>
+        <span style={{ fontSize: '12px', color: 'var(--text-muted)', alignSelf: 'center' }}>
+          Mode <strong style={{ color: 'var(--text-primary)' }}>{preview?.mode ?? '?'}</strong>
+          {' · '}<strong style={{ color: 'var(--text-primary)' }}>{preview?.record_count ?? 0}</strong> records
+        </span>
+      </div>
+
+      {preview?.source_summary && (
+        <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '1rem', background: 'var(--bg-elevated)', borderRadius: '6px', padding: '0.5rem 0.75rem', border: '0.5px solid var(--border-subtle)' }}>
+          {preview.source_summary}
+        </p>
+      )}
+
+      {preview?.sample_records && preview.sample_records.length > 0 && (
+        <div style={{ marginBottom: '1rem' }}>
+          <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            Sample rows ({preview.sample_records.length})
+          </p>
+          <div style={{ overflowX: 'auto', borderRadius: '6px', border: '0.5px solid var(--border)' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
+                <tr>
+                  {cols.map((col: string) => (
+                    <th key={col} style={{ textAlign: 'left', padding: '6px 10px', color: 'var(--text-muted)', fontWeight: 500, borderBottom: '0.5px solid var(--border)', background: 'var(--bg-elevated)', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                      {col}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {preview.sample_records.map((row: Record<string, unknown>, i: number) => (
+                  <tr key={i} style={{ borderBottom: '0.5px solid var(--border-subtle)' }}>
+                    {cols.map((col: string) => (
+                      <td key={col} style={{ padding: '6px 10px', color: 'var(--text-secondary)', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {String(row[col] ?? '')}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: 'flex', gap: '0.5rem', paddingTop: '0.875rem', borderTop: '0.5px solid var(--border)' }}>
+        <button onClick={onApprove} style={{ padding: '0.5rem 1.25rem', background: 'var(--accent-dim)', border: '0.5px solid var(--accent)', borderRadius: '6px', color: 'var(--accent)', fontSize: '13px', fontWeight: 500, cursor: 'pointer', fontFamily: 'inherit' }}>
+          Looks good — start training
+        </button>
+        <button onClick={onCancel} style={{ padding: '0.5rem 1rem', background: 'transparent', border: '0.5px solid var(--danger)', borderRadius: '6px', color: 'var(--danger)', fontSize: '13px', cursor: 'pointer', fontFamily: 'inherit' }}>
+          Reject &amp; cancel
+        </button>
+      </div>
+    </section>
+  );
+}
+
+export default function Dashboard({ state, onReset, onCancel, onApprove }: Props) {
+  const canCancel = state.status === 'running' || state.status === 'awaiting_approval' || state.status === 'cancelling';
   const hasCancelledArtifacts = state.status === 'cancelled' && Boolean(state.artifacts);
   const hasTerminalArtifacts = (state.status === 'cancelled' || state.status === 'failed') && Boolean(state.artifacts);
   const hasRunningDataPreview =
@@ -429,6 +515,11 @@ export default function Dashboard({ state, onReset, onCancel }: Props) {
 
         {/* Pipeline + budget */}
         <PipelineProgress stages={state.stages} costSpent={state.costSpent} budget={state.budget} />
+
+        {/* Data approval gate */}
+        {state.status === 'awaiting_approval' && (
+          <DataApprovalPanel state={state} onApprove={onApprove} onCancel={onCancel} />
+        )}
 
         {state.status === 'failed' && (
           <section
