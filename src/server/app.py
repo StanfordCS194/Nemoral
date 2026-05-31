@@ -1211,13 +1211,13 @@ def _run_manager(record: _RunRecord) -> None:
                     task_type=reasoning.get("task_type"),
                     top_k=3,
                 )
-                suggested_hf = [m["dataset_id"] for m in matches]
+                suggested_hf = [m["id"] for m in matches]
 
             config = build_orchestration_config(
+                reasoning,
                 record.request.prompt,
                 record.request.budget,
-                reasoning,
-                has_data=has_data,
+                has_data,
                 suggested_hf_datasets=suggested_hf or None,
             )
             raise_if_cancelled()

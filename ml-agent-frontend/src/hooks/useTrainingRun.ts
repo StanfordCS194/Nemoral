@@ -115,6 +115,7 @@ function stateFromBackend(next: BackendRunState): TrainingState {
     result: next.result ?? null,
     error: next.error,
     runId: next.run_id,
+    dataPreview: next.dataPreview ?? null,
   });
 }
 
@@ -122,6 +123,7 @@ export function useTrainingRun() {
   const [state, setState] = useState<TrainingState>(makeInitialState);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const runIdRef = useRef<string | null>(null);
+  const pollErrorCount = useRef(0);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
@@ -156,14 +158,21 @@ export function useTrainingRun() {
       setState(prev => ({ ...prev, runId: created.run_id }));
       runIdRef.current = created.run_id;
       await poll(created.run_id);
+      pollErrorCount.current = 0;
       pollRef.current = setInterval(() => {
-        void poll(created.run_id).catch((error: unknown) => {
-          stopPolling();
-          setState(prev => ({
-            ...withTerminalStages({ ...prev, status: 'failed' }),
-            status: 'failed',
-            error: error instanceof Error ? error.message : String(error),
-          }));
+        void poll(created.run_id).then(() => {
+          pollErrorCount.current = 0;
+        }).catch((error: unknown) => {
+          pollErrorCount.current += 1;
+          // Allow up to 3 consecutive poll failures before giving up (transient network blips)
+          if (pollErrorCount.current >= 3) {
+            stopPolling();
+            setState(prev => ({
+              ...withTerminalStages({ ...prev, status: 'failed' }),
+              status: 'failed',
+              error: error instanceof Error ? error.message : String(error),
+            }));
+          }
         });
       }, 2000);
     } catch (error) {
