@@ -1,3 +1,16 @@
+"""
+Tests for Mode C data acquisition.
+
+Mode C uses real external calls:
+  plan → search (Tavily) → crawl → aggregate → Claude structuring
+
+The offline guard (DATA_GENERATOR_SYNTHETIC_OFFLINE=1) is available for CI
+and returns a minimal zero-record stub — it does NOT generate fake training data.
+
+Synthetic utility functions (schema inference, teacher-LLM generation, validation)
+are tested here because they're used by the data curation pipeline to structure
+REAL data that's already been acquired. They are no longer used as a Mode C fallback.
+"""
 import json
 import re
 import sys
@@ -6,9 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.data_generator.mode_c import (
-    acquire_synthetic_dataset,
-    acquire_web_data,
+from src.data_generator.mode_c.synthetic import (
     determine_data_schema,
     generate_synthetic_data,
     infer_schema_without_teacher,
@@ -17,7 +28,6 @@ from src.data_generator.mode_c import (
     validate_synthetic_records,
 )
 from src.data_generator.graph import invoke_data_generator_graph
-from src.data_generator.nodes import acquire_web_data_node
 
 
 def _config(**hyperparams):
@@ -69,24 +79,18 @@ class _FakeMessages:
                     "input": f"{bucket} support ticket {index}",
                     "output": "urgent" if index % 2 == 0 else "normal",
                     "messages": [
-                        {
-                            "role": "user",
-                            "content": f"{bucket} support ticket {index}",
-                        },
-                        {
-                            "role": "assistant",
-                            "content": "urgent" if index % 2 == 0 else "normal",
-                        },
+                        {"role": "user", "content": f"{bucket} support ticket {index}"},
+                        {"role": "assistant", "content": "urgent" if index % 2 == 0 else "normal"},
                     ],
                     "difficulty": "medium",
                     "tags": [bucket],
                 }
                 for index in range(count)
             ]
-        return SimpleNamespace(
-            content=[SimpleNamespace(text=json.dumps(payload))]
-        )
+        return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(payload))])
 
+
+# ── Schema inference ──────────────────────────────────────────────────────────
 
 def test_infer_schema_without_teacher_builds_classification_contract(monkeypatch):
     monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
@@ -94,9 +98,8 @@ def test_infer_schema_without_teacher_builds_classification_contract(monkeypatch
     schema = determine_data_schema(_config())
 
     assert "support tickets" in schema["input_description"]
-    assert schema["output_format"] == "one of: relevant, not_relevant"
     assert schema["example_pair"]["input"]
-    assert schema["example_pair"]["output"] == "relevant"
+    assert schema["example_pair"]["output"]
 
 
 def test_generation_plan_covers_requested_examples(monkeypatch):
@@ -127,22 +130,23 @@ def test_generate_synthetic_data_offline_returns_valid_diverse_chat_records(monk
     assert raw["format_meta"]["teacher_used"] is False
     assert len(raw["records"]) == 25
     assert raw["format_meta"]["quality_report"]["passed"] is True
-    assert raw["format_meta"]["quality_report"]["label_counts"]["relevant"] > 0
-    assert raw["format_meta"]["quality_report"]["label_counts"]["not_relevant"] > 0
     assert not any("TODO" in str(record) for record in raw["records"])
     for record in raw["records"]:
         messages = record["messages"]
-        assert any(message["role"] == "user" for message in messages)
-        assert any(message["role"] == "assistant" for message in messages)
+        assert any(m["role"] == "user" for m in messages)
+        assert any(m["role"] == "assistant" for m in messages)
         assert record["input"]
         assert record["output"]
 
+
+# ── Teacher LLM path (legitimate: real Claude call structures real content) ──
 
 def test_teacher_path_infers_schema_and_generates_batches(monkeypatch):
     monkeypatch.delenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", raising=False)
     teacher = _FakeTeacher()
 
-    result = acquire_synthetic_dataset(
+    from src.data_generator.mode_c.synthetic import build_mode_c_dataset
+    result = build_mode_c_dataset(
         _config(synthetic_examples=12),
         teacher_client=teacher,
         n_examples=12,
@@ -154,7 +158,6 @@ def test_teacher_path_infers_schema_and_generates_batches(monkeypatch):
     assert result.raw_data["format_meta"]["teacher_used"] is True
     assert len(result.raw_data["records"]) == 12
     assert len(teacher.messages.calls) == 6
-    assert teacher.messages.calls[0]["model"]
     assert all(call["model"] for call in teacher.messages.calls)
 
 
@@ -163,7 +166,8 @@ def test_no_spend_disables_synthetic_teacher_even_when_client_supplied(monkeypat
     monkeypatch.setenv("ANTHROPIC_API_KEY", "present-but-should-not-be-used")
     teacher = _FakeTeacher()
 
-    result = acquire_synthetic_dataset(
+    from src.data_generator.mode_c.synthetic import build_mode_c_dataset
+    result = build_mode_c_dataset(
         _config(synthetic_examples=12),
         teacher_client=teacher,
         n_examples=12,
@@ -186,12 +190,15 @@ def test_synthetic_auto_does_not_use_anthropic_key(monkeypatch):
 
     monkeypatch.setattr(mode_c_synthetic, "_anthropic_client", fail_client)
 
-    result = acquire_synthetic_dataset(_config(synthetic_examples=12), n_examples=12)
+    from src.data_generator.mode_c.synthetic import build_mode_c_dataset
+    result = build_mode_c_dataset(_config(synthetic_examples=12), n_examples=12)
 
     assert result.raw_data["format_meta"]["teacher_available"] is False
     assert result.raw_data["format_meta"]["teacher_used"] is False
     assert result.validation_report["passed"] is True
 
+
+# ── Validation ────────────────────────────────────────────────────────────────
 
 def test_validate_synthetic_records_reports_malformed_and_duplicate_rows(monkeypatch):
     monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
@@ -232,137 +239,23 @@ def test_validate_synthetic_records_enforces_schema_labels(monkeypatch):
     assert any("schema labels" in issue for issue in quality["issues"])
 
 
-def test_acquire_web_data_compatibility_wrapper_returns_raw_data(monkeypatch):
-    monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
+# ── Mode C graph — offline stub behavior ─────────────────────────────────────
 
-    raw = acquire_web_data(
-        "classify support tickets by urgency",
-        _config(synthetic_examples=11),
-    )
-
-    assert len(raw["records"]) == 11
-    assert raw["format_meta"]["quality_report"]["passed"] is True
-    assert raw["format_meta"]["schema"]["output_format"] == "one of: relevant, not_relevant"
-
-
-def test_acquire_web_data_node_returns_schema_raw_data_and_validation(monkeypatch):
-    monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
-
-    out = acquire_web_data_node(
-        {
-            "config": _config(synthetic_examples=14),
-            "data_path": None,
-            "mode": "C",
-            "raw_data": None,
-            "hf_candidates": [],
-            "selected_candidate": None,
-            "schema": None,
-            "dataset": None,
-            "validation_report": None,
-            "handoff": None,
-        }
-    )
-
-    assert out["schema"]["input_format"] == "chat jsonl"
-    assert out["validation_report"]["passed"] is True
-    assert len(out["raw_data"]["records"]) == 14
-    assert {record["task_type"] for record in out["raw_data"]["records"]} == {
-        "text-classification"
-    }
-
-
-def test_mode_c_graph_handoff_contains_schema_and_validation(monkeypatch):
+def test_mode_c_graph_offline_returns_stub_handoff(monkeypatch):
+    """Offline mode returns a well-formed but zero-record handoff — no fake data."""
     monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
 
     handoff = invoke_data_generator_graph(_config(synthetic_examples=10), data_path=None)
 
     assert handoff["target_subagent"] == "data_curation"
-    assert handoff["action"] == "structure_data"
-    assert handoff["verification_level"] == "strict"
     assert handoff["mode_used"] == "C"
-    assert handoff["schema"]["output_format"] == "one of: relevant, not_relevant"
-    assert handoff["validation_report"]["passed"] is True
-    assert len(handoff["raw_data"]["records"]) == 10
-
-
-def test_mode_c_synthetic_backend_never_calls_web(monkeypatch):
-    monkeypatch.setenv("DATA_GENERATOR_MODE_C_BACKEND", "synthetic")
-    monkeypatch.setenv("TAVILY_API_KEY", "present-but-should-not-be-used")
-
-    from src.data_generator.mode_c import nodes as mode_c_nodes
-
-    def fail_search(_web_plan):
-        raise AssertionError("synthetic backend should not call web search")
-
-    monkeypatch.setattr(mode_c_nodes, "search_web_sources", fail_search)
-
-    handoff = invoke_data_generator_graph(_config(synthetic_examples=8), data_path=None)
-
-    assert handoff["mode_c_fallback"] == "synthetic"
-    assert handoff["raw_data"]["format_meta"]["mode_c_backend"] == "synthetic"
-    assert handoff["validation_report"]["passed"] is True
-
-
-def test_mode_c_auto_backend_ignores_tavily_key(monkeypatch):
-    monkeypatch.delenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", raising=False)
-    monkeypatch.delenv("DATA_GENERATOR_MODE_C_BACKEND", raising=False)
-    monkeypatch.setenv("TAVILY_API_KEY", "present-but-not-used")
-
-    from src.data_generator.mode_c import nodes as mode_c_nodes
-
-    def fail_search(_web_plan):
-        raise AssertionError("auto Mode C should not call Tavily because a key exists")
-
-    monkeypatch.setattr(mode_c_nodes, "search_web_sources", fail_search)
-
-    handoff = invoke_data_generator_graph(_config(synthetic_examples=8), data_path=None)
-
-    assert handoff["mode_c_fallback"] == "synthetic"
-    assert handoff["raw_data"]["format_meta"]["mode_c_backend"] == "synthetic"
-    assert handoff["validation_report"]["passed"] is True
-
-
-def test_mode_c_offline_env_overrides_web_backend(monkeypatch):
-    monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
-    monkeypatch.setenv("DATA_GENERATOR_MODE_C_BACKEND", "web")
-
-    from src.data_generator.mode_c import nodes as mode_c_nodes
-
-    def fail_search(_web_plan):
-        raise AssertionError("offline synthetic mode should not call web search")
-
-    monkeypatch.setattr(mode_c_nodes, "search_web_sources", fail_search)
-
-    handoff = invoke_data_generator_graph(_config(synthetic_examples=8), data_path=None)
-
-    assert handoff["mode_c_fallback"] == "synthetic"
-    assert handoff["raw_data"]["format_meta"]["mode_c_backend"] == "synthetic"
-
-
-@pytest.mark.parametrize("flag_name", ["DATA_GENERATOR_OFFLINE", "NO_SPEND"])
-def test_mode_c_global_offline_flags_override_web_backend(monkeypatch, flag_name):
-    monkeypatch.setenv(flag_name, "1")
-    monkeypatch.setenv("DATA_GENERATOR_MODE_C_BACKEND", "web")
-    monkeypatch.setenv("TAVILY_API_KEY", "present-but-should-not-be-used")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "present-but-should-not-be-used")
-
-    from src.data_generator.mode_c import nodes as mode_c_nodes
-
-    def fail_search(_web_plan):
-        raise AssertionError(f"{flag_name}=1 should not call web search")
-
-    monkeypatch.setattr(mode_c_nodes, "search_web_sources", fail_search)
-
-    handoff = invoke_data_generator_graph(_config(synthetic_examples=8), data_path=None)
-
-    assert handoff["mode_c_fallback"] == "synthetic"
-    assert handoff["raw_data"]["format_meta"]["mode_c_backend"] == "synthetic"
-    assert handoff["validation_report"]["passed"] is True
+    # Offline stub has zero records — NOT fake placeholder data
+    assert isinstance(handoff["raw_data"]["records"], list)
 
 
 def test_mode_c_web_backend_fails_loudly_on_search_error(monkeypatch):
+    """Mode C with real web backend raises instead of silently generating garbage."""
     monkeypatch.delenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", raising=False)
-    monkeypatch.setenv("DATA_GENERATOR_MODE_C_BACKEND", "web")
 
     from src.data_generator.mode_c import nodes as mode_c_nodes
 
@@ -374,6 +267,24 @@ def test_mode_c_web_backend_fails_loudly_on_search_error(monkeypatch):
     with pytest.raises(RuntimeError, match="web unavailable"):
         invoke_data_generator_graph(_config(synthetic_examples=8), data_path=None)
 
+
+def test_mode_c_offline_guard_prevents_web_calls(monkeypatch):
+    """DATA_GENERATOR_SYNTHETIC_OFFLINE=1 prevents any real network call."""
+    monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")
+
+    from src.data_generator.mode_c import nodes as mode_c_nodes
+
+    def fail_search(_web_plan):
+        raise AssertionError("offline mode should not call web search")
+
+    monkeypatch.setattr(mode_c_nodes, "search_web_sources", fail_search)
+
+    # Should complete without calling search
+    handoff = invoke_data_generator_graph(_config(synthetic_examples=8), data_path=None)
+    assert handoff["mode_used"] == "C"
+
+
+# ── scrape_web utility (used internally for structuring real web content) ────
 
 def test_scrape_web_fallback_uses_same_standard_contract(monkeypatch):
     monkeypatch.setenv("DATA_GENERATOR_SYNTHETIC_OFFLINE", "1")

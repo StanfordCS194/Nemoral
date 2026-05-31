@@ -17,8 +17,10 @@ from src.data_generator.mode_b import (
     parse_explicit_hf_dataset_ids,
 )
 from src.data_generator.mode_c import (
-    acquire_synthetic_dataset,
-    acquire_web_data,
+    WebStructuringResult,
+    structure_web_sources_for_sft,
+)
+from src.data_generator.mode_c.synthetic import (
     build_mode_c_dataset,
     determine_data_schema,
     generate_synthetic_data,
@@ -48,8 +50,8 @@ __all__ = [
     "parse_explicit_hf_dataset_ids",
     "build_explicit_hf_candidates",
     "fetch_hf_datasets",
-    "acquire_synthetic_dataset",
-    "acquire_web_data",
+    "WebStructuringResult",
+    "structure_web_sources_for_sft",
     "build_mode_c_dataset",
     "determine_data_schema",
     "generate_synthetic_data",

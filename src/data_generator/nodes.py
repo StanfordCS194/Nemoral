@@ -10,7 +10,6 @@ from src.data_generator.mode_b import (
     fetch_hf_datasets,
     parse_explicit_hf_dataset_ids,
 )
-from src.data_generator.mode_c import acquire_synthetic_dataset
 from src.types import DataGenState
 
 
@@ -59,13 +58,16 @@ def acquire_hf_data_node(state: DataGenState) -> dict:
 
 
 def acquire_web_data_node(state: DataGenState) -> dict:
-    """Synthetic Mode C acquisition node kept for non-web fallback/tests."""
-    result = acquire_synthetic_dataset(state["config"])
-    return {
-        "schema": result.schema,
-        "raw_data": result.raw_data,
-        "validation_report": result.validation_report,
-    }
+    """
+    Mode C entry point — delegates to the real web acquisition pipeline.
+    This node is not called directly; the graph routes through
+    plan_web_acquisition_node → search_web_sources_node → crawl_web_pages_node
+    → aggregate_web_sources_node. Kept as a stub in case of fallback routing.
+    """
+    raise RuntimeError(
+        "acquire_web_data_node should not be called directly. "
+        "The Mode C graph routes through plan_web_acquisition → search → crawl → aggregate."
+    )
 
 
 def build_handoff_node(state: DataGenState) -> dict:

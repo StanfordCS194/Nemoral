@@ -327,32 +327,21 @@ def test_aggregate_web_sources_uses_structured_records_when_required(monkeypatch
     assert out["raw_data"]["records"][0]["output"] == "urgent"
 
 
-def test_aggregate_web_sources_auto_without_teacher_falls_back_synthetic(monkeypatch):
+def test_aggregate_web_sources_without_teacher_raises(monkeypatch):
+    """When Claude structuring fails (no API key), raise clearly rather than fall back to fake data."""
     monkeypatch.setenv("DATA_GENERATOR_WEB_STRUCTURING", "auto")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "present-but-not-used")
 
-    out = aggregate_web_sources_node(
-        {
-            "config": _config(),
-            "web_plan": {"planner_backend": "test"},
-            "web_search_results": [{"url": "https://example.com/urgency"}],
-            "web_pages": _pages(),
-            "mode_c_backend": "web",
-        }
-    )
-
-    assert out["validation_report"]["passed"] is True
-    assert out["mode_c_fallback"] == "synthetic"
-    assert out["raw_data"]["format_meta"]["file_type"] == "synthetic_chat_jsonl"
-    assert out["raw_data"]["format_meta"]["mode_c_fallback"] == "synthetic"
-    assert out["raw_data"]["format_meta"]["num_pages_crawled"] == 1
-    assert out["raw_data"]["records"][0]["messages"][0]["role"] == "user"
-    assert out["raw_data"]["records"][0]["messages"][-1]["role"] == "assistant"
-    assert any(
-        "web structuring requires a teacher" in issue
-        for issue in out["raw_data"]["format_meta"]["web_structuring_issues"]
-    )
-    assert "Web acquisition report retained for provenance" in out["human_readable"]
+    with pytest.raises(RuntimeError, match="Mode C web structuring produced no trainable"):
+        aggregate_web_sources_node(
+            {
+                "config": _config(),
+                "web_plan": {"planner_backend": "test"},
+                "web_search_results": [{"url": "https://example.com/urgency"}],
+                "web_pages": _pages(),
+                "mode_c_backend": "web",
+            }
+        )
 
 
 def test_aggregate_web_sources_required_without_teacher_raises_structuring_failure(monkeypatch):

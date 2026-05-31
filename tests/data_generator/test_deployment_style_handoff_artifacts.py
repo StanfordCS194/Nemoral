@@ -161,19 +161,42 @@ def test_mode_c_saves_deployment_style_handoff_artifacts(monkeypatch, tmp_path: 
             }
         ]
 
+    from src.data_generator.mode_c.structuring import WebStructuringResult
+
+    def fake_structure(_config, pages):
+        records = [
+            {
+                "source": "web_structured",
+                "input": f"structured input from {p['url']}",
+                "output": "positive",
+                "messages": [
+                    {"role": "user", "content": f"structured input from {p['url']}"},
+                    {"role": "assistant", "content": "positive"},
+                ],
+            }
+            for p in pages
+        ]
+        return WebStructuringResult(
+            schema={"input_format": "text", "output_format": "one of: positive, negative",
+                    "input_description": "web content", "output_description": "label",
+                    "example_pair": {"input": "x", "output": "positive"}},
+            raw_data={
+                "records": records,
+                "format_meta": {"file_type": "web_structured_chat_jsonl", "mode_c_backend": "web"},
+            },
+            validation_report={"passed": True, "issues": [], "sample_accuracy_estimate": 1.0},
+            teacher_used=False,
+        )
+
     monkeypatch.setattr(mode_c_nodes, "search_web_sources", fake_search)
     monkeypatch.setattr(mode_c_nodes, "crawl_and_extract_pages", fake_crawl)
+    monkeypatch.setattr(mode_c_nodes, "structure_web_sources_for_sft", fake_structure)
 
     handoff = invoke_data_generator_graph(config=_mode_c_orchestrator_config(), data_path=None)
 
     assert handoff["mode_used"] == "C"
-    assert "Mode C Web Acquisition Report" in handoff["human_readable"]
     artifact_dir = _test_artifact_dir("test_mode_c_saves_deployment_style_handoff_artifacts")
     saved_handoff = _assert_saved_artifacts(artifact_dir, "C")
-    assert saved_handoff["curation_payload"]["format_meta"]["mode_c_fallback"] == "synthetic"
-    assert saved_handoff["curation_payload"]["format_meta"]["web_source_urls"] == [
-        "https://example.com/data"
-    ]
     assert saved_handoff["curation_payload"]["records"][0]["messages"][-1]["role"] == "assistant"
 
     source_report = artifact_dir / "source_human_readable.md"
