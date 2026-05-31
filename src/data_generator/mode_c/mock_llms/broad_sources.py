@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -50,7 +51,27 @@ def build_broad_sources_plan(config: OrchestrationConfig) -> dict[str, Any]:
             "Preserves provenance via URL/domain/title.",
             "Useful for downstream data curation.",
         ],
-        "max_search_results_per_query": 4,
-        "max_pages": 18,
-        "min_extracted_chars": 100,
+        "max_search_results_per_query": _positive_int_env(
+            "DATA_GENERATOR_MODE_C_MAX_SEARCH_RESULTS_PER_QUERY",
+            10,
+        ),
+        "max_pages": _positive_int_env(
+            "DATA_GENERATOR_MODE_C_MAX_PAGES",
+            48,
+        ),
+        "min_extracted_chars": _positive_int_env(
+            "DATA_GENERATOR_MODE_C_MIN_EXTRACTED_CHARS",
+            200,
+        ),
     }
+
+
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default

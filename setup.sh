@@ -4,13 +4,18 @@ set -e
 echo "Setting up ML Agent demo..."
 
 # Python venv
-if [ ! -d "venv" ]; then
+if [ -d ".venv" ]; then
+  VENV_DIR=".venv"
+elif [ -d "venv" ]; then
+  VENV_DIR="venv"
+else
   echo "Creating Python venv..."
-  python3 -m venv venv
+  python3 -m venv .venv
+  VENV_DIR=".venv"
 fi
 
 echo "Installing Python dependencies..."
-source venv/bin/activate
+source "$VENV_DIR/bin/activate"
 pip install --upgrade pip -q
 pip install -r requirements.txt -q
 

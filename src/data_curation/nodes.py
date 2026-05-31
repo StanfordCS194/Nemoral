@@ -7,6 +7,7 @@ from typing import Any
 
 from src.data_curation.artifacts import (
     resolve_output_dir,
+    update_latest_pointer,
     write_human_readable_summary,
     write_result_bundle,
     write_run_manifest,
@@ -183,6 +184,8 @@ def build_result_node(state: DataCurationState) -> dict[str, Any]:
     artifact_paths = dict(state.get("artifact_paths", {}))
     result_path = write_result_bundle(Path(state["dataset"]["path"]), result)
     artifact_paths["result"] = result_path
+    latest_pointer = update_latest_pointer(Path(state["dataset"]["path"]), artifact_paths)
+    artifact_paths["latest_run"] = latest_pointer
     result["artifact_paths"] = artifact_paths
     return {"artifact_paths": artifact_paths, "result": result}
 

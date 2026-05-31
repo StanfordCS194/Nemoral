@@ -3,6 +3,41 @@ export type TaskType = 'classification' | 'regression' | 'fine-tuning';
 export type LogType = 'default' | 'success' | 'warning' | 'error';
 export type IterationStatus = 'KEPT' | 'REVERTED' | 'PENDING';
 export type RunStatus = 'idle' | 'running' | 'cancelling' | 'cancelled' | 'complete' | 'failed';
+export type SkillLevel = 'beginner' | 'intermediate' | 'expert';
+
+export interface SearchCoord {
+  lr: number;
+  loraRank: number;
+}
+
+export interface ModelPlan {
+  baseModel: string;
+  approach: 'fine-tune-lora' | 'pretrain' | 'full-finetune';
+  estimatedCost: number;
+  reasoning: string[];
+  hyperparams: Record<string, string | number | boolean | null>;
+}
+
+export interface DataPreview {
+  source: 'huggingface' | 'scraped' | 'synthetic';
+  datasetName: string;
+  totalSamples: number;
+  splits: {
+    train: number;
+    val: number;
+    test: number;
+  };
+  columns: string[];
+  samples: Array<Record<string, string | number | boolean | null>>;
+  classDistribution?: Record<string, number>;
+  reasoning: string[];
+  syntheticDetails?: {
+    diversityScore: number;
+    validationsPassed: number;
+    validationsTotal: number;
+    generationPrompt: string;
+  };
+}
 
 export type StartTraining = (
   prompt: string,
@@ -33,6 +68,7 @@ export interface Iteration {
   f1: number;
   primaryMetric?: number | null;
   primaryMetricLabel?: string | null;
+  searchCoord?: SearchCoord;
   status: IterationStatus;
 }
 

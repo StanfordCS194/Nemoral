@@ -145,6 +145,7 @@ def build_config_node(state: ManagerState) -> dict:
 def orchestrate_node(state: ManagerState) -> dict:
     """LangGraph node. Sequences DataGen → DecisionEngine → AutoResearch. Returns: { result }."""
     from src.data_generator.graph import invoke_data_generator_graph
+    from src.data_curation.graph import invoke_data_curation_graph
     from src.decision_engine.decision_engine import run_decision_engine
     from src.autoresearch.autoresearch import invoke_autoresearch_graph
     from src.cost_manager.cost_manager import CostManager
@@ -159,13 +160,14 @@ def orchestrate_node(state: ManagerState) -> dict:
     log_event(AgentName.MANAGER, LogLevel.INFO, "Starting DataGen sub-agent", {})
     handoff = invoke_data_generator_graph(config, state.get("data_path"))
     raise_if_cancelled()
-    dataset = _handoff_to_dataset_result(handoff)
-    _ensure_dataset_is_trainable(dataset)
+    log_event(AgentName.MANAGER, LogLevel.INFO, "Starting DataCuration sub-agent", {})
+    dataset_result = invoke_data_curation_graph(handoff)
+    _ensure_dataset_is_trainable(dataset_result)
 
     # ── 2. Decision Engine — pick model, estimate cost, write training script
     raise_if_cancelled()
     log_event(AgentName.MANAGER, LogLevel.INFO, "Running Decision Engine", {})
-    plan = run_decision_engine(config, dataset)
+    plan = run_decision_engine(config, dataset_result)
     raise_if_cancelled()
     log_decision(
         step="orchestrate",
@@ -197,6 +199,7 @@ def orchestrate_node(state: ManagerState) -> dict:
         f"cost=${result['cost']['total_usd']:.2f}",
         {},
     )
+    result["data_curation"] = dataset_result
     return {"result": result}
 
 
