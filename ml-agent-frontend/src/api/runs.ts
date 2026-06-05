@@ -102,12 +102,19 @@ async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
   }
   if (!response.ok) {
     const body = await response.text();
-    const detail = body.trim() && !body.trim().startsWith('<')
-      ? body.trim()
-      : `Manager API request failed with status ${response.status}.`;
-    throw new Error(
-      `${detail} Check that the Manager API is running and VITE_API_BASE_URL points to its /api prefix.`
-    );
+    let detail = `Manager API request failed with status ${response.status}.`;
+    const trimmed = body.trim();
+    if (trimmed && !trimmed.startsWith('<')) {
+      try {
+        const parsed = JSON.parse(trimmed) as { detail?: unknown };
+        detail = typeof parsed.detail === 'string'
+          ? parsed.detail
+          : trimmed;
+      } catch {
+        detail = trimmed;
+      }
+    }
+    throw new Error(detail);
   }
   return response.json() as Promise<T>;
 }

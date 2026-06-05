@@ -243,15 +243,80 @@ def test_get_cumulative_spend_zero_for_unknown_job(fresh_tinker_state):
 
 def test_get_cumulative_spend_one_million_tokens(fresh_tinker_state):
     api = _api()
-    api.record_tokens("job-2", 1_000_000)
+    api.record_tokens("job-2", 1_000_000, model_id="Qwen/Qwen3.5-9B")
     spend = api.get_cumulative_spend("job-2")
-    assert spend == pytest.approx(0.40, rel=1e-4)
+    assert spend == pytest.approx(1.33, rel=1e-4)
 
 
 def test_get_cumulative_spend_returns_float(fresh_tinker_state):
     api = _api()
-    api.record_tokens("job-3", 250_000)
+    api.record_tokens("job-3", 250_000, model_id="Qwen/Qwen3.5-9B")
     assert isinstance(api.get_cumulative_spend("job-3"), float)
+
+
+def test_category_specific_token_cost_calculation(fresh_tinker_state):
+    api = _api()
+
+    api.record_token_usage(
+        "job-priced",
+        api.TRAIN_FORWARD_BACKWARD,
+        1_000_000,
+        model_id="Qwen/Qwen3.5-9B",
+    )
+    api.record_token_usage(
+        "job-priced",
+        api.VALIDATION_FORWARD,
+        500_000,
+        model_id="Qwen/Qwen3.5-9B",
+    )
+    api.record_token_usage(
+        "job-priced",
+        api.SAMPLING_PROMPT,
+        250_000,
+        model_id="Qwen/Qwen3.5-9B",
+    )
+    api.record_token_usage(
+        "job-priced",
+        api.SAMPLING_GENERATED,
+        100_000,
+        model_id="Qwen/Qwen3.5-9B",
+    )
+
+    ledger = api.get_cost_ledger_snapshot("job-priced")
+    assert ledger["model_id"] == "Qwen/Qwen3.5-9B"
+    assert ledger["pricing_source"] == api.PRICING_SOURCE_URL
+    assert ledger["token_counts_by_category"] == {
+        api.TRAIN_FORWARD_BACKWARD: 1_000_000,
+        api.VALIDATION_FORWARD: 500_000,
+        api.SAMPLING_PROMPT: 250_000,
+        api.SAMPLING_GENERATED: 100_000,
+    }
+    assert ledger["price_per_million_by_category"] == {
+        api.TRAIN_FORWARD_BACKWARD: 1.33,
+        api.VALIDATION_FORWARD: 0.44,
+        api.SAMPLING_PROMPT: 0.44,
+        api.SAMPLING_GENERATED: 1.33,
+    }
+    assert ledger["cost_by_category"][api.TRAIN_FORWARD_BACKWARD] == pytest.approx(1.33)
+    assert ledger["cost_by_category"][api.VALIDATION_FORWARD] == pytest.approx(0.22)
+    assert ledger["cost_by_category"][api.SAMPLING_PROMPT] == pytest.approx(0.11)
+    assert ledger["cost_by_category"][api.SAMPLING_GENERATED] == pytest.approx(0.133)
+    assert ledger["total_live_token_ledger_cost_usd"] == pytest.approx(1.793)
+
+
+def test_unknown_model_records_cost_unavailable_reason(fresh_tinker_state):
+    api = _api()
+
+    api.record_token_usage(
+        "job-unknown-model",
+        api.TRAIN_FORWARD_BACKWARD,
+        1_000_000,
+        model_id="unknown/model",
+    )
+
+    ledger = api.get_cost_ledger_snapshot("job-unknown-model")
+    assert ledger["total_live_token_ledger_cost_usd"] == 0.0
+    assert "unknown/model" in ledger["unavailable_reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +394,64 @@ def test_save_weights_calls_save_for_sampler(fresh_tinker_state):
     tc = MagicMock()
     api.save_weights(tc, name="v1")
     tc.save_weights_for_sampler.assert_called_once_with(name="v1")
+
+
+# ---------------------------------------------------------------------------
+# Inference sampling
+# ---------------------------------------------------------------------------
+
+def test_sample_passes_requested_cap_as_tinker_max_tokens(fresh_tinker_state):
+    _, types_mod = fresh_tinker_state
+    api = _api()
+    sampling_client = MagicMock()
+    sampling_client.sample.return_value = builtin_types.SimpleNamespace(
+        sequences=[builtin_types.SimpleNamespace(tokens=[10, 11])]
+    )
+
+    outputs = api.sample(
+        sampling_client,
+        prompt_tokens=[1, 2, 3],
+        max_new_tokens=17,
+        temperature=0.25,
+    )
+
+    assert outputs == [[10, 11]]
+    types_mod.SamplingParams.assert_called_once_with(
+        max_tokens=17,
+        temperature=0.25,
+    )
+    sampling_client.sample.assert_called_once()
+
+
+def test_sample_records_prompt_and_generated_token_categories(fresh_tinker_state):
+    _, _types_mod = fresh_tinker_state
+    api = _api()
+    sampling_client = MagicMock()
+    sampling_client.sample.return_value = builtin_types.SimpleNamespace(
+        sequences=[
+            builtin_types.SimpleNamespace(tokens=[10, 11, 12]),
+            builtin_types.SimpleNamespace(tokens=[20]),
+        ]
+    )
+
+    api.sample(
+        sampling_client,
+        prompt_tokens=[1, 2, 3, 4],
+        num_samples=2,
+        max_new_tokens=8,
+        job_id="sample-job",
+        model_id="Qwen/Qwen3.5-9B",
+    )
+
+    ledger = api.get_cost_ledger_snapshot("sample-job")
+    assert ledger["token_counts_by_category"][api.SAMPLING_PROMPT] == 4
+    assert ledger["token_counts_by_category"][api.SAMPLING_GENERATED] == 4
+    assert ledger["cost_by_category"][api.SAMPLING_PROMPT] == pytest.approx(
+        round(4 / 1_000_000 * 0.44, 6)
+    )
+    assert ledger["cost_by_category"][api.SAMPLING_GENERATED] == pytest.approx(
+        round(4 / 1_000_000 * 1.33, 6)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -443,8 +566,8 @@ def test_no_spend_guards_allow_ledger_and_cancel_helpers(
     monkeypatch.setenv(env_name, env_value)
 
     api.record_tokens("guarded-job", 250_000)
-    api.record_tokens("guarded-job", 250_000)
-    assert api.get_cumulative_spend("guarded-job") == pytest.approx(0.20)
+    api.record_tokens("guarded-job", 250_000, model_id="Qwen/Qwen3.5-9B")
+    assert api.get_cumulative_spend("guarded-job") == pytest.approx(0.665)
 
     api.cancel_job("guarded-job")
     assert api.is_cancelled("guarded-job")

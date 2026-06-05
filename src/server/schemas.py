@@ -50,6 +50,36 @@ class MetricPoint(BaseModel):
     iteration: int
 
 
+class MetricRunView(BaseModel):
+    id: str
+    label: str
+    runId: str | None = None
+    runIndex: int
+    kind: Literal["baseline", "candidate", "training"] = "training"
+    status: str | None = None
+    experiment: str | None = None
+    reason: str | None = None
+    diff: str | None = None
+    costUsd: float | None = None
+    costUnavailableReason: str | None = None
+    runtimeSeconds: float | None = None
+    maxSteps: int | None = None
+    completedSteps: int | None = None
+    modelName: str | None = None
+    finalLoss: float | None = None
+    finalPrimaryMetric: float | None = None
+    bestValidationScore: float | None = None
+    bestStep: int | None = None
+    primaryMetricLabel: str = "Primary Score"
+    artifactPath: str | None = None
+    initialCheckpointPath: str | None = None
+    bestCheckpointPath: str | None = None
+    bestSamplerPath: str | None = None
+    samplerPath: str | None = None
+    statePath: str | None = None
+    metrics: list[MetricPoint] = Field(default_factory=list)
+
+
 class IterationView(BaseModel):
     id: str
     experiment: str
@@ -63,6 +93,7 @@ class IterationView(BaseModel):
 
 class LogEntryView(BaseModel):
     time: str
+    timestamp: str | None = None
     component: str
     message: str
     type: Literal["default", "success", "warning", "error"]
@@ -81,6 +112,7 @@ class ArtifactView(BaseModel):
 class RunArtifactsView(BaseModel):
     modelPath: str | None = None
     checkpoints: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
     metrics: dict[str, Any] | None = None
     sample: dict[str, Any] | None = None
     files: list[ArtifactView] = Field(default_factory=list)
@@ -95,6 +127,26 @@ class RunProvenanceView(BaseModel):
     budgetSkipReason: str | None = None
     liveServices: list[str] = Field(default_factory=list)
     evidence: list[str] = Field(default_factory=list)
+
+
+class CostDetailsView(BaseModel):
+    reportedUsd: float = 0.0
+    liveTokenEstimatedUsd: float | None = None
+    accountedEstimatedUsd: float | None = None
+    unavailableReason: str | None = None
+    mode: Literal["live_token_estimate", "accounted_estimate", "reported"] = "reported"
+
+
+class TrainingProgressView(BaseModel):
+    currentStep: int = 0
+    maxSteps: int | None = None
+    percentComplete: float | None = None
+    latestLoss: float | None = None
+    latestPrimaryMetric: float | None = None
+    latestPrimaryMetricLabel: str | None = None
+    lastUpdateTime: str | None = None
+    metricWindowCount: int = 0
+    metricTotalCount: int = 0
 
 
 
@@ -115,11 +167,14 @@ class RunState(BaseModel):
     dataPath: str | None = None
     costSpent: float
     metrics: list[MetricPoint]
+    metricRuns: list[MetricRunView] = Field(default_factory=list)
     iterations: list[IterationView]
     logs: list[LogEntryView]
     stages: list[PipelineStage]
     artifacts: RunArtifactsView | None = None
     provenance: RunProvenanceView = Field(default_factory=RunProvenanceView)
+    costDetails: CostDetailsView = Field(default_factory=CostDetailsView)
+    trainingProgress: TrainingProgressView | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
     dataPreview: DataPreviewView | None = None
