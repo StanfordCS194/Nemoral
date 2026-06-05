@@ -1,10 +1,11 @@
-import type { PipelineStage } from '../types';
+import type { CostDetails, PipelineStage } from '../types';
 import Tooltip from './Tooltip';
 
 interface Props {
   stages: PipelineStage[];
   costSpent: number;
   budget: number;
+  costDetails?: CostDetails | null;
 }
 
 function StageIcon({ status }: { status: PipelineStage['status'] }) {
@@ -55,9 +56,23 @@ function StageIcon({ status }: { status: PipelineStage['status'] }) {
   );
 }
 
-export default function PipelineProgress({ stages, costSpent, budget }: Props) {
-  const pct = budget > 0 ? Math.min((costSpent / budget) * 100, 100) : 0;
+export default function PipelineProgress({ stages, costSpent, budget, costDetails }: Props) {
+  const liveCost = costDetails?.mode === 'live_token_estimate' && typeof costDetails.liveTokenEstimatedUsd === 'number'
+    ? costDetails.liveTokenEstimatedUsd
+    : null;
+  const displayedCost = liveCost ?? costSpent;
+  const pct = budget > 0 ? Math.min((displayedCost / budget) * 100, 100) : 0;
   const barColor = pct >= 70 ? 'var(--danger)' : pct >= 50 ? 'var(--warning)' : 'var(--accent)';
+  const costLabel = liveCost !== null
+    ? 'Live token-ledger cost'
+    : costDetails?.mode === 'accounted_estimate'
+      ? 'Accounted final cost'
+      : 'Accounted/estimated run cost';
+  const costTooltip = liveCost !== null
+    ? 'Deterministic published-price token ledger from Tinker token counts. This is not actual billing data.'
+    : costDetails?.mode === 'accounted_estimate'
+      ? 'Final backend-accounted or estimated run cost after training completed.'
+      : costDetails?.unavailableReason ?? 'Cost is unavailable until the backend records token or artifact cost data.';
   const stageColor = (status: PipelineStage['status']) => {
     if (status === 'in-progress') return 'var(--accent)';
     if (status === 'failed') return 'var(--danger)';
@@ -128,15 +143,15 @@ export default function PipelineProgress({ stages, costSpent, budget }: Props) {
       <div style={{ marginTop: '1rem' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.375rem' }}>
           <div style={{ display: 'flex', alignItems: 'center' }}>
-            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Budget</span>
+            <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>{costLabel}</span>
             <Tooltip
-              label="Budget Usage"
-              body="Tracks budget-accounted usage against the run cap. Dry-run and no-spend runs use reserved or estimated budget, not provider-billed spend."
+              label="Run Cost Against Cap"
+              body={costTooltip}
               placement="bottom"
             />
           </div>
           <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
-            ${costSpent.toFixed(2)} / ${budget.toFixed(2)}
+            ${displayedCost.toFixed(2)} / ${budget.toFixed(2)}
             <span style={{ marginLeft: '0.5rem', color: pct >= 70 ? 'var(--danger)' : pct >= 50 ? 'var(--warning)' : 'var(--text-muted)' }}>
               ({pct.toFixed(0)}%)
             </span>
@@ -153,7 +168,7 @@ export default function PipelineProgress({ stages, costSpent, budget }: Props) {
           aria-valuenow={pct}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-label="Budget usage"
+          aria-label={costLabel}
         >
           <div
             style={{

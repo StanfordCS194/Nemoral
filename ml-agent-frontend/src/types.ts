@@ -28,15 +28,15 @@ export interface DataPreview {
     test: number;
   };
   columns: string[];
-  samples: Array<Record<string, string | number | boolean | null>>;
-  classDistribution?: Record<string, number>;
+  samples: Record<string, unknown>[];
+  classDistribution?: Record<string, number> | null;
   reasoning: string[];
   syntheticDetails?: {
     diversityScore: number;
     validationsPassed: number;
     validationsTotal: number;
     generationPrompt: string;
-  };
+  } | null;
 }
 
 export type StartTraining = (
@@ -60,6 +60,36 @@ export interface MetricPoint {
   iteration: number;
 }
 
+export interface MetricRun {
+  id: string;
+  label: string;
+  runId?: string | null;
+  runIndex: number;
+  kind: 'baseline' | 'candidate' | 'training';
+  status?: string | null;
+  experiment?: string | null;
+  reason?: string | null;
+  diff?: string | null;
+  costUsd?: number | null;
+  costUnavailableReason?: string | null;
+  runtimeSeconds?: number | null;
+  maxSteps?: number | null;
+  completedSteps?: number | null;
+  modelName?: string | null;
+  finalLoss?: number | null;
+  finalPrimaryMetric?: number | null;
+  bestValidationScore?: number | null;
+  bestStep?: number | null;
+  primaryMetricLabel?: string | null;
+  artifactPath?: string | null;
+  initialCheckpointPath?: string | null;
+  bestCheckpointPath?: string | null;
+  bestSamplerPath?: string | null;
+  samplerPath?: string | null;
+  statePath?: string | null;
+  metrics: MetricPoint[];
+}
+
 export interface Iteration {
   id: string;
   experiment: string;
@@ -68,13 +98,13 @@ export interface Iteration {
   f1: number;
   primaryMetric?: number | null;
   primaryMetricLabel?: string | null;
-  searchCoord?: SearchCoord;
   status: IterationStatus;
-  searchCoord?: { lr: number; loraRank: number } | null;
+  searchCoord?: SearchCoord | null;
 }
 
 export interface LogEntry {
   time: string;
+  timestamp?: string | null;
   component: string;
   message: string;
   type: LogType;
@@ -93,6 +123,7 @@ export interface ArtifactFile {
 export interface RunArtifacts {
   modelPath?: string | null;
   checkpoints: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
   metrics?: Record<string, unknown> | null;
   sample?: Record<string, unknown> | null;
   files: ArtifactFile[];
@@ -109,6 +140,26 @@ export interface RunProvenance {
   evidence: string[];
 }
 
+export interface CostDetails {
+  reportedUsd: number;
+  liveTokenEstimatedUsd?: number | null;
+  accountedEstimatedUsd?: number | null;
+  unavailableReason?: string | null;
+  mode: 'live_token_estimate' | 'accounted_estimate' | 'reported';
+}
+
+export interface TrainingProgress {
+  currentStep: number;
+  maxSteps?: number | null;
+  percentComplete?: number | null;
+  latestLoss?: number | null;
+  latestPrimaryMetric?: number | null;
+  latestPrimaryMetricLabel?: string | null;
+  lastUpdateTime?: string | null;
+  metricWindowCount: number;
+  metricTotalCount: number;
+}
+
 export interface TrainingState {
   status: RunStatus;
   stage: number;
@@ -118,41 +169,18 @@ export interface TrainingState {
   dataPath?: string | null;
   costSpent: number;
   metrics: MetricPoint[];
+  metricRuns?: MetricRun[];
   iterations: Iteration[];
   logs: LogEntry[];
   stages: PipelineStage[];
   artifacts?: RunArtifacts | null;
   provenance?: RunProvenance | null;
+  costDetails?: CostDetails | null;
+  trainingProgress?: TrainingProgress | null;
   result?: Record<string, unknown> | null;
   error?: string | null;
   runId?: string;
   dataPreview?: DataPreviewInfo | null;
-}
-export type SkillLevel = 'beginner' | 'intermediate' | 'expert';
-
-export interface ModelPlan {
-  approach: 'fine-tune-lora' | 'pretrain' | 'full-finetune';
-  baseModel: string;
-  estimatedCost: number;
-  reasoning: string[];
-  hyperparams: Record<string, string | number | boolean>;
-}
-
-export interface DataPreview {
-  source: 'huggingface' | 'scraped' | 'synthetic';
-  datasetName: string;
-  totalSamples: number;
-  splits: { train: number; val: number; test: number };
-  columns: string[];
-  samples: Record<string, unknown>[];
-  classDistribution?: Record<string, number> | null;
-  reasoning: string[];
-  syntheticDetails?: {
-    diversityScore: number;
-    validationsPassed: number;
-    validationsTotal: number;
-    generationPrompt: string;
-  } | null;
 }
 
 export interface DataPreviewInfo {
@@ -162,4 +190,3 @@ export interface DataPreviewInfo {
   schema_info: Record<string, unknown>;
   source_summary: string;
 }
-

@@ -118,12 +118,15 @@ export function useTrainingSimulation() {
     dataPath: null,
     costSpent: 0,
     metrics: [],
+    metricRuns: [],
     iterations: [],
     logs: [],
     stages: makeStages(),
     artifacts: null,
     result: null,
     provenance: null,
+    costDetails: null,
+    trainingProgress: null,
   });
 
   const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
@@ -140,7 +143,7 @@ export function useTrainingSimulation() {
   const appendLog = useCallback((entry: Omit<LogEntry, 'time'>) => {
     setState(prev => {
       const newLog: LogEntry = { ...entry, time: nowTime() };
-      const logs = [newLog, ...prev.logs].slice(0, 50);
+      const logs = [...prev.logs, newLog].slice(-50);
       return { ...prev, logs };
     });
   }, []);
@@ -157,12 +160,15 @@ export function useTrainingSimulation() {
       dataPath: normalizedDataPath,
       costSpent: 0,
       metrics: [],
+      metricRuns: [],
       iterations: [],
       logs: [],
       stages: makeStages(),
       artifacts: null,
       result: null,
       provenance: SIMULATION_PROVENANCE,
+      costDetails: null,
+      trainingProgress: null,
     });
 
     let cursor = 0; // ms elapsed
@@ -286,6 +292,8 @@ export function useTrainingSimulation() {
       artifacts: null,
       result: null,
       provenance: null,
+      costDetails: null,
+      trainingProgress: null,
     });
   }, []);
 
@@ -306,5 +314,5 @@ export function useTrainingSimulation() {
     }));
   }, []);
 
-  return { state, start, reset, cancel, approve: async () => {} };
+  return { state, start, reset, cancel, approve: async () => {}, refresh: async () => {} };
 }

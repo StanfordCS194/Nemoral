@@ -1,4 +1,4 @@
-import type { MetricPoint } from '../types';
+import type { CostDetails, MetricPoint, TrainingProgress } from '../types';
 import { formatPrimaryMetric, metricPointValue, primaryMetricLabel } from '../utils/metricDisplay';
 import Tooltip from './Tooltip';
 
@@ -6,24 +6,26 @@ interface Props {
   metrics: MetricPoint[];
   costSpent: number;
   budget?: number;
+  costDetails?: CostDetails | null;
+  trainingProgress?: TrainingProgress | null;
 }
 
 const TOOLTIPS: Record<string, { label: string; body: string }> = {
   loss: {
-    label: 'Training Loss',
-    body: 'Measures how wrong the model\'s predictions are on training data. Lower is better — a steadily decreasing value means the model is learning.',
+    label: 'Train CE/token',
+    body: 'Token-normalized cross entropy over assistant target tokens on training batches. Lower is better.',
   },
   primary: {
-    label: 'Primary Metric',
-    body: 'The higher-is-better score returned by the evaluation step. Tinker SFT runs report the normalized primary score derived from validation loss.',
+    label: 'Validation Score (CE/token)',
+    body: 'The higher-is-better validation score derived from real validation CE/token on the validation split.',
   },
   cost: {
-    label: 'Budget Accounted',
-    body: 'Amount counted against the run budget so far. Dry-run and no-spend runs use reserved or estimated budget, not provider-billed spend.',
+    label: 'Spend Display',
+    body: 'During active Tinker training this shows the deterministic published-price token ledger. After completion it shows backend accounted or estimated run cost.',
   },
   iter: {
     label: 'Metric Points',
-    body: 'How many metric points the backend has reported for this run. The API does not expose a planned total for every backend.',
+    body: 'How many metric points are displayed in the chart window. Long runs may retain only the latest points.',
   },
 };
 
@@ -57,27 +59,44 @@ function MetricCard({ label, value, tooltipKey }: CardProps) {
   );
 }
 
-export default function MetricsGrid({ metrics, costSpent }: Props) {
+export default function MetricsGrid({ metrics, costSpent, costDetails, trainingProgress }: Props) {
   const last = metrics[metrics.length - 1];
   const loss = last ? last.loss.toFixed(4) : '—';
   const scoreLabel = primaryMetricLabel(last?.primaryMetricLabel);
   const score = formatPrimaryMetric(metricPointValue(last), scoreLabel);
-  const cost = `$${costSpent.toFixed(2)}`;
-  const metricCount = metrics.length ? String(metrics.length) : '—';
+  const liveSpend = costDetails?.liveTokenEstimatedUsd;
+  const costValue = typeof liveSpend === 'number' && costDetails?.mode === 'live_token_estimate'
+    ? liveSpend
+    : costSpent;
+  const cost = `$${costValue.toFixed(2)}`;
+  const costLabel = costDetails?.mode === 'live_token_estimate'
+    ? 'Live token-ledger cost'
+    : costDetails?.mode === 'accounted_estimate'
+      ? 'Accounted final cost'
+      : 'Accounted/estimated run cost';
+  const totalPoints = trainingProgress?.metricTotalCount ?? last?.iteration ?? metrics.length;
+  const windowPoints = trainingProgress?.metricWindowCount ?? metrics.length;
+  const metricCount = windowPoints
+    ? windowPoints < totalPoints
+      ? `Last ${windowPoints} of ${totalPoints}`
+      : String(windowPoints)
+    : '—';
 
   return (
     <div
+      className="metrics-grid"
       style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(4, 1fr)',
+        gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
         gap: '12px',
         marginBottom: '1.5rem',
+        minWidth: 0,
       }}
       aria-label="Training metrics"
     >
-      <MetricCard label="Training Loss" value={loss} tooltipKey="loss" />
-      <MetricCard label={scoreLabel} value={score} tooltipKey="primary" />
-      <MetricCard label="Budget Used" value={cost} tooltipKey="cost" />
+      <MetricCard label="Train CE/token" value={loss} tooltipKey="loss" />
+      <MetricCard label={scoreLabel === 'Primary Score' ? 'Validation Score (CE/token)' : scoreLabel} value={score} tooltipKey="primary" />
+      <MetricCard label={costLabel} value={cost} tooltipKey="cost" />
       <MetricCard label="Metric Points" value={metricCount} tooltipKey="iter" />
     </div>
   );

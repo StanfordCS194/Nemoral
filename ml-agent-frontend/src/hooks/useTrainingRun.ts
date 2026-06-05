@@ -12,11 +12,14 @@ function makeInitialState(): TrainingState {
     dataPath: null,
     costSpent: 0,
     metrics: [],
+    metricRuns: [],
     iterations: [],
     logs: [],
     stages: [],
     artifacts: null,
     provenance: null,
+    costDetails: null,
+    trainingProgress: null,
     result: null,
     error: null,
   };
@@ -37,6 +40,7 @@ function makeStartingState(
     dataPath: dataPath ?? null,
     costSpent: 0,
     metrics: [],
+    metricRuns: [],
     iterations: [],
     logs: [],
     stages: [
@@ -49,6 +53,8 @@ function makeStartingState(
     ],
     artifacts: null,
     provenance: null,
+    costDetails: null,
+    trainingProgress: null,
     result: null,
     error: null,
   };
@@ -56,6 +62,14 @@ function makeStartingState(
 
 function isTerminalStatus(status: TrainingState['status']) {
   return status === 'complete' || status === 'failed' || status === 'cancelled';
+}
+
+function initialRunIdFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const runId = params.get('run_id') ?? params.get('runId');
+  const normalized = runId?.trim();
+  return normalized || null;
 }
 
 function terminalStageStatus(status: TrainingState['status']): Extract<StageStatus, 'failed' | 'cancelled'> | null {
@@ -107,11 +121,14 @@ function stateFromBackend(next: BackendRunState): TrainingState {
     dataPath: next.dataPath ?? null,
     costSpent: next.costSpent,
     metrics: next.metrics,
+    metricRuns: next.metricRuns ?? [],
     iterations: next.iterations,
     logs: next.logs,
     stages: next.stages,
     artifacts: next.artifacts ?? null,
     provenance: next.provenance ?? null,
+    costDetails: next.costDetails ?? null,
+    trainingProgress: next.trainingProgress ?? null,
     result: next.result ?? null,
     error: next.error,
     runId: next.run_id,
@@ -123,6 +140,7 @@ export function useTrainingRun() {
   const [state, setState] = useState<TrainingState>(makeInitialState);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const runIdRef = useRef<string | null>(null);
+  const initialRunIdRef = useRef<string | null>(initialRunIdFromLocation());
   const pollErrorCount = useRef(0);
 
   const stopPolling = useCallback(() => {
@@ -141,7 +159,54 @@ export function useTrainingRun() {
     if (isTerminalStatus(next.status)) {
       stopPolling();
     }
+    return next;
   }, [stopPolling]);
+
+  const beginPolling = useCallback(async (runId: string) => {
+    runIdRef.current = runId;
+    const next = await poll(runId);
+    pollErrorCount.current = 0;
+    if (isTerminalStatus(next.status)) return;
+
+    pollRef.current = setInterval(() => {
+      void poll(runId).then(() => {
+        pollErrorCount.current = 0;
+      }).catch((error: unknown) => {
+        pollErrorCount.current += 1;
+        // Allow up to 3 consecutive poll failures before giving up (transient network blips)
+        if (pollErrorCount.current >= 3) {
+          stopPolling();
+          setState(prev => ({
+            ...withTerminalStages({ ...prev, status: 'failed' }),
+            status: 'failed',
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        }
+      });
+    }, 2000);
+  }, [poll, stopPolling]);
+
+  useEffect(() => {
+    const initialRunId = initialRunIdRef.current;
+    if (!initialRunId) return;
+    initialRunIdRef.current = null;
+    stopPolling();
+    void beginPolling(initialRunId).catch((error: unknown) => {
+      setState(prev => ({
+        ...withTerminalStages({ ...prev, status: 'failed' }),
+        status: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+        runId: initialRunId,
+      }));
+    });
+  }, [beginPolling, stopPolling]);
+
+  const refresh = useCallback(async () => {
+    const runId = runIdRef.current ?? state.runId;
+    if (!runId) return;
+    const next = await getRun(runId);
+    setState(stateFromBackend(next));
+  }, [state.runId]);
 
   const start = useCallback<StartTraining>(async (prompt, budget, taskType, dataPath = null) => {
     const normalizedDataPath = dataPath?.trim() || null;
@@ -156,25 +221,12 @@ export function useTrainingRun() {
         data_path: normalizedDataPath,
       });
       setState(prev => ({ ...prev, runId: created.run_id }));
-      runIdRef.current = created.run_id;
-      await poll(created.run_id);
-      pollErrorCount.current = 0;
-      pollRef.current = setInterval(() => {
-        void poll(created.run_id).then(() => {
-          pollErrorCount.current = 0;
-        }).catch((error: unknown) => {
-          pollErrorCount.current += 1;
-          // Allow up to 3 consecutive poll failures before giving up (transient network blips)
-          if (pollErrorCount.current >= 3) {
-            stopPolling();
-            setState(prev => ({
-              ...withTerminalStages({ ...prev, status: 'failed' }),
-              status: 'failed',
-              error: error instanceof Error ? error.message : String(error),
-            }));
-          }
-        });
-      }, 2000);
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        url.searchParams.set('run_id', created.run_id);
+        window.history.replaceState(null, '', url);
+      }
+      await beginPolling(created.run_id);
     } catch (error) {
       setState(prev => ({
         ...withTerminalStages({ ...prev, status: 'failed' }),
@@ -182,11 +234,17 @@ export function useTrainingRun() {
         error: error instanceof Error ? error.message : String(error),
       }));
     }
-  }, [poll, stopPolling]);
+  }, [beginPolling, stopPolling]);
 
   const reset = useCallback(() => {
     stopPolling();
     runIdRef.current = null;
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('run_id');
+      url.searchParams.delete('runId');
+      window.history.replaceState(null, '', url);
+    }
     setState(makeInitialState());
   }, [stopPolling]);
 
@@ -232,5 +290,5 @@ export function useTrainingRun() {
     }
   }, [state.runId, state.status, stopPolling]);
 
-  return { state, start, reset, cancel, approve };
+  return { state, start, reset, cancel, approve, refresh };
 }
