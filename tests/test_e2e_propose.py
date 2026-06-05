@@ -37,7 +37,7 @@ from src.autoresearch.autoresearch import (
     propose_hypothesis,
     revert_patch,
 )
-from src.autoresearch.config import BOUNDS, TrainingConfig
+from src.autoresearch.config import BOUNDS, DEFAULT_SFT_BATCH_SIZE, TrainingConfig
 from src.autoresearch.diff_utils import format_patch_as_diff, parse_diff_to_patch
 from src.autoresearch.loop import AutoResearchLoop
 from src.autoresearch.proposer import (
@@ -323,7 +323,7 @@ class TestHelperFunctions:
         original = apply_patch(str(path), json.dumps({"batch_size": 64}))
         assert TrainingConfig.load(path).batch_size == 64
         revert_patch(str(path), original)
-        assert TrainingConfig.load(path).batch_size == 16
+        assert TrainingConfig.load(path).batch_size == DEFAULT_SFT_BATCH_SIZE
 
 
 # ═════════════════════════════════════════════════════════════════════════════

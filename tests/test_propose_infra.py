@@ -20,14 +20,19 @@ import random
 import pytest
 
 from src.autoresearch.autoresearch import apply_patch as ar_apply_patch, revert_patch
-from src.autoresearch.config import BOUNDS, TrainingConfig
+from src.autoresearch.config import BOUNDS, DEFAULT_SFT_BATCH_SIZE, TrainingConfig
 from src.autoresearch.diff_utils import format_patch_as_diff, parse_diff_to_patch
 from src.autoresearch.loop import AutoResearchLoop
 from src.autoresearch.proposer import (
+    COARSE_TINKER_PROPOSAL_GRID,
     LocalPerturbationProposalStrategy,
     Proposal,
+    ProposalValidationError,
     RandomSearchProposalStrategy,
     SearchSpace,
+    TinkerPlaybookProposalStrategy,
+    validate_tinker_candidate_round,
+    validate_tinker_proposal_patch,
 )
 
 
@@ -114,6 +119,123 @@ def test_local_strategy_fixed_seed_increments_between_calls(base_config):
     p1 = strategy.propose(base_config, [])
     p2 = strategy.propose(base_config, [])
     assert p1.metadata["seed"] != p2.metadata["seed"]
+
+
+def test_tinker_playbook_proposals_use_coarse_grid():
+    config = TrainingConfig(
+        model_name="Qwen/Qwen3.5-9B",
+        learning_rate=1e-4,
+        batch_size=256,
+        max_seq_length=16384,
+        lora_rank=32,
+        num_epochs=1,
+    )
+
+    observed: dict[str, set] = {}
+    for seed in range(12):
+        proposal = TinkerPlaybookProposalStrategy(seed=seed).propose(config, [])
+        patch = validate_tinker_proposal_patch(proposal.patch, config.to_dict())
+        param, value = next(iter(patch.items()))
+        observed.setdefault(param, set()).add(value)
+
+    assert observed
+    for param, values in observed.items():
+        assert values.issubset(set(COARSE_TINKER_PROPOSAL_GRID[param]))
+
+
+def test_tinker_playbook_does_not_emit_tiny_live_perturbations():
+    config = TrainingConfig(
+        model_name="Qwen/Qwen3.5-9B",
+        learning_rate=1e-4,
+        batch_size=256,
+        max_seq_length=16384,
+        lora_rank=32,
+        num_epochs=1,
+    )
+
+    for seed in range(12):
+        proposal = TinkerPlaybookProposalStrategy(seed=seed).propose(config, [])
+        patch = proposal.patch
+        param, value = next(iter(patch.items()))
+        if param == "learning_rate":
+            ratio = float(value) / config.learning_rate
+            assert ratio <= 0.5 or ratio >= 2.0
+            assert value != pytest.approx(9.65e-5)
+        elif param == "batch_size":
+            assert value in {64, 128, 256, 512}
+            assert value != 239
+        elif param == "max_seq_length":
+            assert value in {4096, 8192, 16384, 32768}
+            assert value != 16550
+
+
+def test_local_strategy_uses_playbook_for_tinker_backend():
+    config = TrainingConfig(
+        model_name="Qwen/Qwen3.5-9B",
+        learning_rate=1e-4,
+        batch_size=256,
+        max_seq_length=16384,
+        lora_rank=32,
+        num_epochs=1,
+    )
+    strategy = LocalPerturbationProposalStrategy(seed=0, backend="tinker_sft")
+
+    proposal = strategy.propose(config, [])
+
+    assert proposal.metadata["strategy"] == "tinker_playbook"
+    validate_tinker_proposal_patch(proposal.patch, config.to_dict())
+
+
+def test_tinker_validator_rejects_odd_batch_size():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", batch_size=256)
+    with pytest.raises(ProposalValidationError, match="coarse live Tinker grid"):
+        validate_tinker_proposal_patch({"batch_size": 239}, config.to_dict())
+
+
+def test_tinker_validator_rejects_non_bucket_sequence_length():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", max_seq_length=16384)
+    with pytest.raises(ProposalValidationError, match="coarse live Tinker grid"):
+        validate_tinker_proposal_patch({"max_seq_length": 16550}, config.to_dict())
+
+
+def test_tinker_validator_rejects_near_identical_learning_rate():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", learning_rate=1e-4)
+    with pytest.raises(ProposalValidationError, match="coarse live Tinker grid"):
+        validate_tinker_proposal_patch({"learning_rate": 9.65e-5}, config.to_dict())
+
+
+def test_tinker_validator_enforces_learning_rate_effect_size():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", learning_rate=2e-4)
+    with pytest.raises(ProposalValidationError, match="at least 2x or 0.5x"):
+        validate_tinker_proposal_patch({"learning_rate": 3e-4}, config.to_dict())
+
+
+def test_tinker_validator_allows_coarse_learning_rate_change():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", learning_rate=1e-4)
+    assert validate_tinker_proposal_patch({"learning_rate": 2e-4}, config.to_dict()) == {
+        "learning_rate": 2e-4
+    }
+
+
+def test_tinker_candidate_round_caps_live_candidate_count():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", learning_rate=1e-4)
+    candidates = [
+        {"name": f"candidate_{idx}", "patch": {"learning_rate": 2e-4}, "rationale": f"r{idx}"}
+        for idx in range(4)
+    ]
+    with pytest.raises(ProposalValidationError, match="live Tinker max"):
+        validate_tinker_candidate_round(candidates, config.to_dict())
+
+
+def test_tinker_candidate_round_checks_budget():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", learning_rate=1e-4)
+    with pytest.raises(ProposalValidationError, match="exceeds remaining budget"):
+        validate_tinker_candidate_round(
+            [{"name": "higher_lr", "patch": {"learning_rate": 2e-4}, "rationale": "test 2x lr"}],
+            config.to_dict(),
+            estimated_round_cost_usd=3.0,
+            remaining_budget_usd=2.5,
+        )
 
 
 # ─── 4. Regressed params extracted from diff string, not JSON ─────────────────
@@ -333,7 +455,7 @@ def test_ar_apply_patch_returns_valid_original_json(tmp_path, base_config):
 
     original = ar_apply_patch(str(config_path), json.dumps({"batch_size": 32}))
     old = json.loads(original)
-    assert old["batch_size"] == 16  # TrainingConfig default
+    assert old["batch_size"] == DEFAULT_SFT_BATCH_SIZE
 
 
 def test_ar_apply_patch_rejects_invalid_patch_without_writing(tmp_path, base_config):

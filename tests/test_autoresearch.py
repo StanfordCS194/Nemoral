@@ -315,12 +315,13 @@ def test_compare_scores_not_improved_when_lower():
     assert delta["improved"] is False
 
 
-def test_compare_scores_tiny_positive_delta_is_not_improved():
-    new_score = {"scalar": 0.057829344672345545, "metrics": {}, "critique": ""}
-    baseline = {"scalar": 0.0577940194157755, "metrics": {}, "critique": ""}
+def test_compare_scores_sub_one_percent_validation_gain_is_improved():
+    new_score = {"scalar": 0.726242043, "metrics": {}, "critique": ""}
+    baseline = {"scalar": 0.719117883, "metrics": {}, "critique": ""}
     delta = compare_scores(new_score, baseline)
-    assert delta["relative_pct"] == pytest.approx(0.0611, abs=0.001)
-    assert delta["improved"] is False
+    assert delta["relative_pct"] == pytest.approx(0.99068, abs=0.00001)
+    assert delta["improved"] is True
+    assert decide_keep_or_revert(delta) == "KEEP"
 
 
 def test_compare_scores_zero_baseline_allows_positive_improvement():
@@ -335,6 +336,7 @@ def test_compare_scores_tie_not_improved():
     delta = compare_scores(score, score)
     assert delta["improved"] is False
     assert delta["absolute"] == pytest.approx(0.0)
+    assert decide_keep_or_revert(delta) == "REVERT"
 
 
 # ─── decide_keep_or_revert ────────────────────────────────────────────────────
@@ -400,6 +402,90 @@ def test_evaluate_node_compares_against_current_best(monkeypatch):
 
     assert out["last_delta"]["improved"] is False
     assert out["last_delta"]["absolute"] == pytest.approx(-0.10)
+
+
+def test_evaluate_node_uses_best_validation_score_for_tinker_decisions(tmp_path):
+    import src.autoresearch.autoresearch as ar
+
+    run_dir = tmp_path / "candidate"
+    run_dir.mkdir()
+    (run_dir / "metrics.json").write_text(
+        json.dumps(
+            {
+                "train_loss": 0.01,
+                "val_loss": 0.82,
+                "primary_metric": 0.99,
+                "best_validation_score": 0.55,
+                "best_validation_step": 32,
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = _make_state(
+        eval_suite={
+            "primary_metric": "primary_metric",
+            "metrics": [],
+            "test_split_path": "",
+            "use_llm_grading": False,
+        },
+        baseline_score={"scalar": 0.50, "metrics": {}, "critique": ""},
+        best_score={"scalar": 0.56, "metrics": {}, "critique": ""},
+        last_result={
+            "job_id": "candidate",
+            "status": "COMPLETED",
+            "metrics": {"train_loss": 0.01, "primary_metric": 0.99},
+            "model_path": str(run_dir),
+            "cost_usd": 0.01,
+            "logs_path": "candidate.jsonl",
+        },
+    )
+
+    out = ar.evaluate_node(state)
+
+    assert out["last_score"]["scalar"] == pytest.approx(0.55)
+    assert out["last_delta"]["improved"] is False
+    assert out["last_delta"]["absolute"] == pytest.approx(-0.01)
+
+
+def test_evaluate_node_missing_validation_reverts_even_with_primary_metric_proxy(tmp_path):
+    import src.autoresearch.autoresearch as ar
+
+    run_dir = tmp_path / "candidate"
+    run_dir.mkdir()
+    (run_dir / "metrics.json").write_text(
+        json.dumps(
+            {
+                "train_loss": 0.01,
+                "primary_metric": 0.99,
+            }
+        ),
+        encoding="utf-8",
+    )
+    state = _make_state(
+        eval_suite={
+            "primary_metric": "primary_metric",
+            "metrics": [],
+            "test_split_path": "",
+            "use_llm_grading": False,
+        },
+        baseline_score={"scalar": 0.719117883, "metrics": {}, "critique": ""},
+        best_score={"scalar": 0.719117883, "metrics": {}, "critique": ""},
+        last_result={
+            "job_id": "candidate",
+            "status": "COMPLETED",
+            "metrics": {"train_loss": 0.01, "primary_metric": 0.99},
+            "model_path": str(run_dir),
+            "cost_usd": 0.01,
+            "logs_path": "candidate.jsonl",
+        },
+    )
+
+    out = ar.evaluate_node(state)
+
+    assert out["last_score"]["scalar"] == pytest.approx(0.0)
+    assert out["last_score"]["critique"] == "No validation score available in Tinker metrics."
+    assert out["last_delta"]["improved"] is False
+    assert decide_keep_or_revert(out["last_delta"]) == "REVERT"
 
 
 # ─── log_iteration ────────────────────────────────────────────────────────────
@@ -477,6 +563,8 @@ def test_log_node_uses_pre_patch_config_for_kept_diff(tmp_path):
         out = ar.log_node(state)
 
         assert out["diary"][0]["decision"] == "KEPT"
+        assert out["diary"][0]["notes"].startswith("best so far;")
+        assert "delta=+20.000000%" in out["diary"][0]["notes"]
         assert "- learning_rate: 0.0001" in out["diary"][0]["patch"]
         assert "+ learning_rate: 0.0002" in out["diary"][0]["patch"]
     finally:
@@ -716,7 +804,9 @@ def test_log_node_required_eval_adaptation_calls_adaptor(monkeypatch, tmp_path):
         out = ar.log_node(state)
 
         assert calls
-        assert calls[0]["weaknesses"][-1] == "-2.0% \u2014 no improvement"
+        assert calls[0]["weaknesses"][-1] == (
+            "no improvement; delta=-2.000000% (absolute -0.010000000)"
+        )
         assert out["eval_suite"]["metrics"] == ["accuracy", "hard_case"]
     finally:
         ar._DIARY_PATH = original_path
@@ -941,6 +1031,59 @@ def test_propose_hypothesis_still_rejects_unsupported_tinker_patch(monkeypatch):
         )
 
 
+def test_propose_hypothesis_prompt_uses_full_proposal_context(monkeypatch):
+    import src.autoresearch.autoresearch as ar
+
+    captured = {}
+
+    class FakeContent:
+        text = json.dumps(
+            {
+                "description": "Increase learning_rate from 1e-4 to 2e-4.",
+                "patch": {"learning_rate": 2e-4},
+                "expected_effect": "Improve real validation score.",
+                "search_strategy": "playbook",
+            }
+        )
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return type("FakeMessage", (), {"content": [FakeContent()]})()
+
+    class FakeAnthropic:
+        def __init__(self):
+            self.messages = FakeMessages()
+
+    full_history = [
+        {"iteration": idx, "patch": {"learning_rate": 5e-5}, "decision": "REVERTED"}
+        for idx in range(1, 9)
+    ]
+    proposal_context = {
+        "current_best_config": {"learning_rate": 1e-4},
+        "prior_candidates": {
+            "compact_full_history_table": full_history,
+            "recent_candidate_details": full_history[-5:],
+        },
+    }
+    monkeypatch.setattr(ar.anthropic, "Anthropic", FakeAnthropic)
+
+    ar.propose_hypothesis(
+        {"learning_rate": 1e-4},
+        full_history,
+        _minimal_task(),
+        allowed_params=["learning_rate"],
+        proposal_context=proposal_context,
+    )
+
+    prompt = captured["messages"][0]["content"]
+    assert "Proposal context:" in prompt
+    assert "Recent experiment history" not in prompt
+    assert "compact_full_history_table" in prompt
+    assert '"iteration": 1' in prompt
+    assert '"iteration": 8' in prompt
+
+
 def test_adapt_eval_suite_no_spend_blocks_anthropic_client(monkeypatch):
     import src.autoresearch.autoresearch as ar
 
@@ -1049,7 +1192,6 @@ def _tinker_propose_state():
             "lora_config": {"rank": 8, "alpha": 16, "dropout": 0.05, "target_modules": []},
             "estimated_cost": 1.0,
             "estimated_time_min": 5,
-            "training_script_path": "outputs/scripts/train.py",
             "eval_metric": "primary_metric",
             "backend": "tinker_sft",
             "dataset_path": "/tmp/train.jsonl",
@@ -1067,9 +1209,129 @@ def _tinker_propose_state():
                 "notes": "",
             },
         },
-        current_script="outputs/scripts/train.py",
+        current_script="/tmp/train.jsonl",
         current_config={"learning_rate": 1e-4, "batch_size": 4},
     )
+
+
+def _tinker_history_record(iteration: int, *, decision: str = "REVERTED"):
+    score = 0.70 + iteration * 0.01
+    return {
+        "iteration": iteration,
+        "hypothesis": f"Candidate {iteration}",
+        "patch": f"- batch_size: 256\n+ batch_size: {128 if iteration % 2 else 512}",
+        "cost_usd": 0.10 * iteration,
+        "metrics": {
+            "train_loss": 0.40 - iteration * 0.01,
+            "train_loss_weight": 1000.0 + iteration,
+            "train_target_tokens": 10_000 + iteration,
+            "val_loss": 1.0 / score - 1.0,
+            "best_val_loss": 1.0 / score - 1.0,
+            "primary_metric": score,
+            "best_validation_score": score,
+            "best_validation_step": 8 + iteration,
+            "best_validation_loss_weight": 256.0,
+            "best_validation_target_tokens": 2000 + iteration,
+        },
+        "decision": decision,
+        "notes": "best so far" if decision == "KEPT" else "no improvement",
+        "proposal_context": {
+            "candidate": {
+                "patch": {"batch_size": 128 if iteration % 2 else 512},
+                "resolved_full_config": {
+                    "model_name": "Qwen/Qwen3.5-9B",
+                    "learning_rate": 1e-4,
+                    "batch_size": 128 if iteration % 2 else 512,
+                    "num_epochs": 1,
+                    "max_seq_length": 16384,
+                },
+                "target_steps": 59 if iteration % 2 else 15,
+                "step_plan": {
+                    "target_steps": 59 if iteration % 2 else 15,
+                    "train_examples": 7473,
+                    "val_examples": 1319,
+                },
+                "estimated_cost_usd": 0.5,
+                "rationale": "test batch composition",
+            },
+            "result": {
+                "runtime_seconds": 20.0 + iteration,
+                "token_counts": {
+                    "train_model_input_tokens": 50_000 + iteration,
+                    "validation_model_input_tokens": 4096 + iteration,
+                    "train_target_tokens": 10_000 + iteration,
+                    "validation_target_tokens": 2000 + iteration,
+                },
+                "validation_trajectory": {
+                    "validation_points": 3,
+                    "first_validation_score": score - 0.03,
+                    "first_validation_step": 4,
+                    "best_validation_score": score,
+                    "best_validation_step": 8 + iteration,
+                    "final_validation_score": score - 0.01,
+                    "final_validation_step": 12 + iteration,
+                    "slope_per_train_step": 0.002,
+                },
+            },
+        },
+    }
+
+
+def test_build_proposal_context_includes_full_history_and_budget():
+    import src.autoresearch.autoresearch as ar
+
+    state = _tinker_propose_state()
+    state["plan"]["dataset"] = {
+        "path": "/tmp/gsm8k.jsonl",
+        "format": "jsonl",
+        "train_size": 7473,
+        "val_size": 1319,
+        "test_size": 1319,
+    }
+    state["plan"]["estimated_run_cost_usd"] = 1.25
+    state["baseline_result"] = {
+        "job_id": "baseline",
+        "status": "COMPLETED",
+        "metrics": {
+            "train_loss": 0.50,
+            "train_target_tokens": 9000,
+            "best_val_loss": 0.45,
+            "primary_metric": 1 / 1.45,
+            "best_validation_score": 1 / 1.45,
+            "best_validation_step": 30,
+            "best_validation_target_tokens": 1800,
+        },
+        "model_path": "/tmp/missing-baseline",
+        "cost_usd": 0.2,
+        "logs_path": "/tmp/missing-baseline/metrics.jsonl",
+    }
+    state["diary"] = [
+        _tinker_history_record(idx, decision="KEPT" if idx == 4 else "REVERTED")
+        for idx in range(1, 8)
+    ]
+
+    context = ar._build_proposal_context(
+        state,
+        _minimal_task(),
+        allowed_params=["learning_rate", "batch_size"],
+    )
+
+    history = context["prior_candidates"]
+    table = history["compact_full_history_table"]
+    assert len(table) == 7
+    assert len(history["recent_candidate_details"]) == 5
+    assert table[0]["iteration"] == 1
+    assert table[-1]["iteration"] == 7
+    assert table[0]["resolved_full_config"]["batch_size"] == 128
+    assert table[0]["target_steps"] == 59
+    assert table[0]["train_tokens"] == 50_001
+    assert table[0]["validation_tokens"] == 4097
+    assert table[0]["validation_trajectory_summary"]["first_validation_score"] == pytest.approx(0.68)
+    assert context["baseline_config"]["model_name"] == "Qwen/Qwen3.5-9B"
+    assert context["baseline_metrics"]["best_validation_step"] == 30
+    assert context["budget"]["estimated_next_candidate_cost_usd"] == pytest.approx(1.25)
+    assert context["budget"]["remaining_budget_usd"] == pytest.approx(7.0)
+    assert len(context["rejected_candidate_reasons"]) == 6
 
 
 def test_propose_node_auto_without_anthropic_key_uses_local_proposer(monkeypatch, tmp_path):
@@ -1102,8 +1364,10 @@ def test_propose_node_auto_without_anthropic_key_uses_local_proposer(monkeypatch
 
     assert len(patch) == 1
     assert key in SUPPORTED_TINKER_TUNABLES
-    assert out["current_script"] == "outputs/scripts/train.py"
+    assert out["current_script"] == "/tmp/train.jsonl"
     assert out["last_description"]
+    assert "resolved_full_config" in out["proposal_context"]["candidate"]
+    assert "step_plan" in out["proposal_context"]["candidate"]
     before_config = TrainingConfig(
         model_name="Qwen/Qwen3.5-9B",
         learning_rate=1e-4,
@@ -1219,11 +1483,179 @@ def test_propose_node_explicit_claude_uses_propose_hypothesis(monkeypatch, tmp_p
     assert json.loads(out["current_patch"]) == {"learning_rate": 2e-4}
 
 
+def test_propose_node_passes_full_context_to_claude_proposer(monkeypatch, tmp_path):
+    import src.autoresearch.autoresearch as ar
+
+    config_path = tmp_path / "current.json"
+    TrainingConfig(
+        model_name="Qwen/Qwen3.5-9B",
+        learning_rate=1e-4,
+        batch_size=256,
+    ).save(config_path)
+    monkeypatch.setattr(ar, "_CONFIG_PATH", config_path)
+    monkeypatch.setenv("AUTORESEARCH_PROPOSER", "claude")
+    captured = {}
+
+    def fake_propose_hypothesis(
+        current_config,
+        diary,
+        task,
+        allowed_params=None,
+        proposal_context=None,
+    ):
+        captured["current_config"] = current_config
+        captured["diary_len"] = len(diary)
+        captured["allowed_params"] = allowed_params
+        captured["proposal_context"] = proposal_context
+        return {
+            "description": "Increase learning_rate from 1e-4 to 2e-4.",
+            "patch": json.dumps({"learning_rate": 2e-4}),
+            "expected_effect": "Improve heldout validation score.",
+            "search_strategy": "claude",
+        }
+
+    state = _tinker_propose_state()
+    state["current_config"] = {"learning_rate": 1e-4, "batch_size": 256}
+    state["plan"]["dataset"] = {
+        "path": "/tmp/gsm8k.jsonl",
+        "format": "jsonl",
+        "train_size": 7473,
+        "val_size": 1319,
+        "test_size": 1319,
+    }
+    state["diary"] = [
+        _tinker_history_record(idx, decision="KEPT" if idx == 4 else "REVERTED")
+        for idx in range(1, 8)
+    ]
+    monkeypatch.setattr(ar, "propose_hypothesis", fake_propose_hypothesis)
+
+    out = ar.propose_node(state)
+
+    proposal_context = captured["proposal_context"]
+    assert captured["diary_len"] == 7
+    assert proposal_context["prior_candidates"]["candidate_count"] == 7
+    assert len(proposal_context["prior_candidates"]["compact_full_history_table"]) == 7
+    assert proposal_context["prior_candidates"]["compact_full_history_table"][0]["iteration"] == 1
+    assert proposal_context["prior_candidates"]["compact_full_history_table"][-1]["iteration"] == 7
+    assert proposal_context["current_best_config"]["batch_size"] == 256
+    assert proposal_context["budget"]["estimated_candidate_costs"][0]["fits_remaining_budget"] is True
+    assert json.loads(out["current_patch"]) == {"learning_rate": 2e-4}
+    assert out["proposal_context"]["candidate"]["resolved_full_config"]["learning_rate"] == 2e-4
+    assert out["proposal_context"]["candidate"]["target_steps"] == 30
+
+
+def test_propose_node_rejects_tiny_tinker_patch_before_config_write(monkeypatch, tmp_path):
+    import src.autoresearch.autoresearch as ar
+
+    config_path = tmp_path / "current.json"
+    TrainingConfig(
+        model_name="Qwen/Qwen3.5-9B",
+        learning_rate=1e-4,
+        batch_size=256,
+    ).save(config_path)
+    before = config_path.read_text()
+    events = []
+    monkeypatch.setattr(ar, "_CONFIG_PATH", config_path)
+    monkeypatch.setenv("AUTORESEARCH_PROPOSER", "claude")
+    monkeypatch.setattr(
+        ar,
+        "log_event",
+        lambda agent, level, message, metadata=None, **kwargs: events.append(
+            {"level": level, "message": message, "metadata": metadata or {}}
+        ),
+    )
+
+    def fake_propose_hypothesis(*args, **kwargs):
+        return {
+            "description": "Decrease learning_rate from 1e-4 to 9.65e-5.",
+            "patch": json.dumps({"learning_rate": 9.65e-5}),
+            "expected_effect": "Try a tiny optimizer nudge.",
+            "search_strategy": "claude",
+        }
+
+    monkeypatch.setattr(ar, "propose_hypothesis", fake_propose_hypothesis)
+
+    with pytest.raises(ar.ProposalValidationError, match="coarse live Tinker grid"):
+        ar.propose_node(_tinker_propose_state())
+
+    assert config_path.read_text() == before
+    assert any("rejected invalid Tinker candidate" in event["message"] for event in events)
+    rejection = [event for event in events if "rejected invalid Tinker candidate" in event["message"]][0]
+    assert rejection["metadata"]["patch"] == {"learning_rate": 9.65e-5}
+
+
+def test_propose_node_records_coarse_grid_provenance(monkeypatch, tmp_path):
+    import src.autoresearch.autoresearch as ar
+
+    config_path = tmp_path / "current.json"
+    TrainingConfig(
+        model_name="Qwen/Qwen3.5-9B",
+        learning_rate=1e-4,
+        batch_size=256,
+    ).save(config_path)
+    monkeypatch.setattr(ar, "_CONFIG_PATH", config_path)
+    monkeypatch.setenv("AUTORESEARCH_PROPOSER", "claude")
+
+    def fake_propose_hypothesis(*args, **kwargs):
+        return {
+            "description": "Increase learning_rate from 1e-4 to 2e-4.",
+            "patch": json.dumps({"learning_rate": 2e-4}),
+            "expected_effect": "Test faster adaptation under one epoch.",
+            "search_strategy": "claude",
+        }
+
+    monkeypatch.setattr(ar, "propose_hypothesis", fake_propose_hypothesis)
+
+    out = ar.propose_node(_tinker_propose_state())
+
+    assert json.loads(out["current_patch"]) == {"learning_rate": 2e-4}
+    assert out["proposal_context"]["provenance"] == "claude"
+    assert out["proposal_context"]["candidate_count"] == 1
+    assert "learning_rate" in out["proposal_context"]["candidate_grid"]
+    assert out["proposal_context"]["candidate"]["patch"] == {"learning_rate": 2e-4}
+
+
 def test_continue_edge_ends_when_budget_exhausted():
     diary = [{"cost_usd": 60.0, "iteration": 1, "hypothesis": "", "patch": "",
               "metrics": {}, "decision": "KEPT", "notes": ""}]
     state = _make_state(diary=diary, iteration=1)
     # budget is 50.0, spent 60.0
+    assert continue_edge(state) == "__end__"
+
+
+def test_continue_edge_ends_before_launching_unaffordable_next_tinker_candidate():
+    class Budget:
+        status = None
+        spent_usd = 23.75
+        remaining_budget = 1.25
+
+    history = _tinker_history_record(1, decision="KEPT")
+    history["cost_usd"] = 4.25
+    history["proposal_context"]["candidate"]["target_steps"] = 118
+    history["proposal_context"]["result"]["target_steps"] = 118
+    state = _tinker_propose_state()
+    state.update(
+        {
+            "config": {
+                **state["config"],
+                "compute_budget": 25.0,
+            },
+            "plan": {
+                **state["plan"],
+                "estimated_run_cost_usd": 1.12,
+            },
+            "diary": [history],
+            "cost_manager": Budget(),
+            "proposal_context": {
+                "candidate": {
+                    "target_steps": 118,
+                    "step_plan": {"target_steps": 118},
+                }
+            },
+            "iteration": 2,
+        }
+    )
+
     assert continue_edge(state) == "__end__"
 
 
@@ -1423,7 +1855,7 @@ def test_autoresearch_graph_passes_plan_dataset_splits_to_tinker(monkeypatch, tm
     config = {
         "data": False,
         "prompt": "test",
-        "compute_budget": 0.03,
+        "compute_budget": 0.05,
         "training_procedure": {
             "task_type": "text-classification",
             "data_format": "jsonl",
@@ -1434,7 +1866,7 @@ def test_autoresearch_graph_passes_plan_dataset_splits_to_tinker(monkeypatch, tm
         },
     }
 
-    result = ar.invoke_autoresearch_graph(plan, config, FakeCostManager(0.03))
+    result = ar.invoke_autoresearch_graph(plan, config, FakeCostManager(0.05))
 
     assert [call["path"] for call in calls] == [str(dataset_path), str(dataset_path)]
     assert [call["splits"] for call in calls] == [

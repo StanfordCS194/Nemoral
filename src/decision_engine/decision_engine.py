@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 
+from src.autoresearch.config import DEFAULT_SFT_BATCH_SIZE, DEFAULT_SFT_NUM_EPOCHS
+from src.tinker_api.sft_runner import DEFAULT_TINKER_MODEL
 from src.types import (
     CostEstimate,
     DatasetResult,
@@ -19,7 +21,6 @@ from src.types import (
     TaskAnalysis,
     TrainingPlan,
 )
-from src.tinker_api.sft_runner import DEFAULT_TINKER_MODEL
 
 # Cost per GPU-hour on Tinker (USD) — update when Tinker docs confirm pricing
 _TINKER_GPU_COST_PER_HOUR = 2.50
@@ -105,8 +106,11 @@ def estimate_autoresearch_run_cost(
         return round(total_cost, 4)
 
     train_size = _positive_int(dataset["dataset"].get("train_size"), default=1)
-    batch_size = _positive_int(hp.get("batch_size"), default=16)
-    epochs = _positive_int(hp.get("num_epochs", hp.get("epochs")), default=3)
+    batch_size = _positive_int(hp.get("batch_size"), default=DEFAULT_SFT_BATCH_SIZE)
+    epochs = _positive_int(
+        hp.get("num_epochs", hp.get("epochs")),
+        default=DEFAULT_SFT_NUM_EPOCHS,
+    )
     full_steps = max(1, math.ceil(train_size / batch_size) * epochs)
     bounded_steps = _positive_int(max_steps, default=full_steps)
     ratio = min(1.0, bounded_steps / full_steps)

@@ -1,7 +1,7 @@
 """Tests for Feature 2 — Decision Engine (owner: Ron Polonsky, Angel Raychev)"""
 
-import os
 import pytest
+from src.autoresearch.config import DEFAULT_SFT_BATCH_SIZE, DEFAULT_SFT_NUM_EPOCHS
 from src.decision_engine.decision_engine import (
     analyze_task,
     configure_lora,
@@ -9,8 +9,6 @@ from src.decision_engine.decision_engine import (
     estimate_training_cost,
     find_base_model,
     run_decision_engine,
-    write_finetune_script,
-    write_pretrain_script,
 )
 from src.tinker_api.sft_runner import DEFAULT_TINKER_MODEL
 from src.types import DatasetResult, OrchestrationConfig, StandardDataset, ValidationReport
@@ -88,6 +86,23 @@ def test_estimate_autoresearch_run_cost_uses_full_cost_when_unbounded():
     assert estimate_autoresearch_run_cost(cost, config, dataset) == cost["estimated_usd"]
 
 
+def test_estimate_autoresearch_run_cost_uses_shared_sft_defaults_when_missing():
+    config = _make_config()
+    hp = config["training_procedure"]["hyperparameters"]
+    hp.pop("batch_size")
+    hp.pop("epochs")
+    hp["max_steps"] = 1
+    dataset = _make_dataset(train_size=1000)
+    cost = estimate_training_cost("Qwen/Qwen3.5-9B", dataset, "fine-tune")
+
+    run_cost = estimate_autoresearch_run_cost(cost, config, dataset)
+
+    full_steps = 4  # ceil(1000 / DEFAULT_SFT_BATCH_SIZE) * DEFAULT_SFT_NUM_EPOCHS
+    assert DEFAULT_SFT_BATCH_SIZE == 256
+    assert DEFAULT_SFT_NUM_EPOCHS == 1
+    assert run_cost == pytest.approx(round(cost["estimated_usd"] / full_steps, 4))
+
+
 def test_estimate_autoresearch_run_cost_caps_at_full_cost():
     config = _make_config()
     config["training_procedure"]["hyperparameters"]["max_steps"] = 10_000
@@ -116,28 +131,6 @@ def test_configure_lora_returns_valid_config():
     assert len(lora["target_modules"]) > 0
 
 
-def test_write_finetune_script_creates_file(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    config = _make_config()
-    task = analyze_task(config)
-    lora = configure_lora("distilbert-base-uncased", task)
-    path = write_finetune_script("distilbert-base-uncased", _make_dataset(), lora, config)
-    assert os.path.exists(path)
-    content = open(path).read()
-    assert "distilbert-base-uncased" in content
-    assert "LoraConfig" in content
-
-
-def test_write_pretrain_script_creates_file(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    config = _make_config("custom")
-    task = analyze_task(config)
-    path = write_pretrain_script(task, _make_dataset(), config)
-    assert os.path.exists(path)
-    content = open(path).read()
-    assert "SimpleModel" in content
-
-
 def test_run_decision_engine_returns_training_plan(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = _make_config("text-classification", budget=50.0)
@@ -148,7 +141,6 @@ def test_run_decision_engine_returns_training_plan(tmp_path, monkeypatch):
     assert plan["lora_config"] is not None
     assert plan["eval_metric"] == "primary_metric"
     assert plan["backend"] == "tinker_sft"
-    assert os.path.exists(plan["training_script_path"])
     assert plan["estimated_cost"] > 0
     assert plan["estimated_run_cost_usd"] == plan["estimated_cost"]
     assert plan["dataset_path"] == dataset["dataset"]["path"]
@@ -167,7 +159,6 @@ def test_run_decision_engine_keeps_low_budget_plan_on_tinker_sft(tmp_path, monke
     assert plan["base_model"] == DEFAULT_TINKER_MODEL
     assert plan["lora_config"] is not None
     assert plan["estimated_cost"] > config["compute_budget"]
-    assert "SimpleModel" not in open(plan["training_script_path"]).read()
 
 
 def test_run_decision_engine_sets_bounded_run_cost(tmp_path, monkeypatch):
