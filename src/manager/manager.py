@@ -14,6 +14,14 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.autoresearch.config import (
+    DEFAULT_SFT_BATCH_SIZE,
+    DEFAULT_SFT_LEARNING_RATE,
+    DEFAULT_SFT_LORA_ALPHA,
+    DEFAULT_SFT_LORA_RANK,
+    DEFAULT_SFT_MAX_SEQ_LENGTH,
+    DEFAULT_SFT_NUM_EPOCHS,
+)
 from src.data_sources import looks_like_local_data_path, normalize_hf_dataset_source
 from src.runtime_context import get_output_root, raise_if_cancelled
 from src.types import (
@@ -253,8 +261,8 @@ def orchestrate_node(state: ManagerState) -> dict:
     log_event(
         AgentName.MANAGER,
         LogLevel.INFO,
-        f"{summary} — {result['n_iterations']} iterations, "
-        f"cost=${result['cost']['total_usd']:.2f}",
+        f"{summary} — {result['n_iterations']} AutoResearch candidate iterations, "
+        f"accounted_cost=${result['cost']['total_usd']:.2f}",
         {},
     )
     result["data_curation"] = dataset_result
@@ -380,15 +388,18 @@ def _local_task_reasoning(prompt: str, budget: float, has_data: bool) -> TaskRea
         else "generated jsonl with messages or input/output fields"
     )
     hyperparameters = {
-        "learning_rate": 1e-4,
-        "batch_size": 4,
-        "epochs": 1,
-        "num_epochs": 1,
-        "max_seq_len": 512,
-        "max_seq_length": 512,
-        "lora_rank": 8,
-        "max_steps": 5,
+        "learning_rate": DEFAULT_SFT_LEARNING_RATE,
+        "batch_size": DEFAULT_SFT_BATCH_SIZE,
+        "epochs": DEFAULT_SFT_NUM_EPOCHS,
+        "num_epochs": DEFAULT_SFT_NUM_EPOCHS,
+        "max_seq_len": DEFAULT_SFT_MAX_SEQ_LENGTH,
+        "max_seq_length": DEFAULT_SFT_MAX_SEQ_LENGTH,
+        "lora_rank": DEFAULT_SFT_LORA_RANK,
+        "lora_alpha": DEFAULT_SFT_LORA_ALPHA,
     }
+    explicit_max_steps = _explicit_max_steps_from_prompt(prompt)
+    if explicit_max_steps is not None:
+        hyperparameters["max_steps"] = explicit_max_steps
     return TaskReasoning(
         task_type=task_type,
         data_format=data_format,
@@ -400,6 +411,26 @@ def _local_task_reasoning(prompt: str, budget: float, has_data: bool) -> TaskRea
             "was not enabled."
         ),
     )
+
+
+def _explicit_max_steps_from_prompt(prompt: str) -> int | None:
+    """Return a user-requested hard step cap, if the prompt explicitly contains one."""
+    text = prompt.lower()
+    patterns = (
+        r"(?:max[_\s-]?steps|step\s+cap|hard\s+cap)\D{0,24}(\d{1,6})",
+        r"(\d{1,6})\s*(?:train(?:ing)?\s*)?steps?\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        try:
+            value = int(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
 
 
 def _infer_local_task_type(prompt: str) -> str:

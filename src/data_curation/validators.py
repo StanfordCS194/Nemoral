@@ -14,9 +14,10 @@ def derive_extraction_schema(handoff: dict[str, Any]) -> dict[str, Any]:
 
     training = config.get("training_procedure", {}) if isinstance(config.get("training_procedure"), dict) else {}
     task_type = str(training.get("task_type") or "text_classification")
+    task_key = task_type.replace("-", "_")
 
     label_space = _derive_label_space(handoff)
-    if "classification" in task_type.replace("-", "_"):
+    if "classification" in task_key:
         return {
             "schema_version": "extraction_schema.v1",
             "task_type": task_type,
@@ -25,7 +26,7 @@ def derive_extraction_schema(handoff: dict[str, Any]) -> dict[str, Any]:
             "output_fields": ["label"],
             "label_space": label_space,
         }
-    if task_type in {"qa", "question_answering"}:
+    if task_key in {"qa", "question_answering"}:
         return {
             "schema_version": "extraction_schema.v1",
             "task_type": task_type,
@@ -40,7 +41,7 @@ def derive_extraction_schema(handoff: dict[str, Any]) -> dict[str, Any]:
         "example_unit": "one input output training example",
         "input_fields": ["input"],
         "output_fields": ["output"],
-        "label_space": label_space,
+        "label_space": [],
     }
 
 
@@ -108,9 +109,9 @@ def write_standard_dataset(
         split = _stable_split(example)
         splits[split].append(example)
 
-    _write_jsonl(train_path, splits["train"])
-    _write_jsonl(val_path, splits["val"])
-    _write_jsonl(test_path, splits["test"])
+    _write_jsonl(train_path, [_training_record(row) for row in splits["train"]])
+    _write_jsonl(val_path, [_training_record(row) for row in splits["val"]])
+    _write_jsonl(test_path, [_training_record(row) for row in splits["test"]])
 
     summary = {
         "train_size": len(splits["train"]),
@@ -122,6 +123,12 @@ def write_standard_dataset(
     dataset = {
         "path": str(output_dir),
         "format": "jsonl",
+        "training_format": "tinker_sft_input_output_jsonl",
+        "record_schema": {
+            "input_field": "input",
+            "output_field": "output",
+            "metadata_field": "metadata",
+        },
         "train_size": len(splits["train"]),
         "val_size": len(splits["val"]),
         "test_size": len(splits["test"]),
@@ -191,6 +198,10 @@ def _dedupe_key(example: dict[str, Any]) -> str:
 
 
 def _stable_split(example: dict[str, Any]) -> str:
+    source_split = _source_split(example)
+    if source_split is not None:
+        return source_split
+
     canonical = _dedupe_key(example)
     bucket = int(canonical[:8], 16) % 100
     if bucket < 80:
@@ -200,9 +211,63 @@ def _stable_split(example: dict[str, Any]) -> str:
     return "test"
 
 
+def _source_split(example: dict[str, Any]) -> str | None:
+    metadata = example.get("metadata")
+    split = None
+    if isinstance(metadata, dict):
+        split = metadata.get("split")
+        document_metadata = metadata.get("document_metadata")
+        if split is None and isinstance(document_metadata, dict):
+            split = document_metadata.get("split")
+
+    if split is None:
+        split = example.get("split")
+    if split is None:
+        return None
+
+    normalized = str(split).strip().lower()
+    if normalized in {"train", "training"}:
+        return "train"
+    if normalized in {"validation", "valid", "val", "dev", "eval"}:
+        return "val"
+    if normalized in {"test", "testing"}:
+        return "test"
+    return None
+
+
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     lines = [json.dumps(row, ensure_ascii=True) for row in rows]
     payload = "\n".join(lines)
     if payload:
         payload += "\n"
     path.write_text(payload, encoding="utf-8")
+
+
+def _training_record(example: dict[str, Any]) -> dict[str, Any]:
+    messages = example.get("messages")
+    if isinstance(messages, list):
+        return {"messages": messages}
+
+    record = {
+        "input": _payload_text(example.get("input")),
+        "output": _payload_text(example.get("output")),
+    }
+    metadata = example.get("metadata")
+    if isinstance(metadata, dict) and metadata:
+        record["metadata"] = metadata
+    for key in ("source_locator", "source_kind", "source_chunk_id", "source_doc_ids"):
+        value = example.get(key)
+        if value:
+            record[key] = value
+    return record
+
+
+def _payload_text(payload: Any) -> str:
+    if isinstance(payload, dict):
+        values = [str(value).strip() for value in payload.values() if str(value).strip()]
+        if len(values) == 1:
+            return values[0]
+        return json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    if payload is None:
+        return ""
+    return str(payload).strip()

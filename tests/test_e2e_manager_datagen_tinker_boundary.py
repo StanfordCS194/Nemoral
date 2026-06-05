@@ -48,8 +48,6 @@ def test_manager_datagen_decision_autoresearch_tinker_boundary_offline(
         assert rows
         assert all(_has_chat_or_io_contract(row) for row in rows)
         assert config.model_name == DEFAULT_TINKER_MODEL
-        assert max_steps is not None
-        assert 1 <= int(max_steps) <= 5
 
         runner_calls.append(
             {

@@ -21,6 +21,10 @@ from src.data_curation.validators import (
 )
 from src.types import DataCurationState
 
+_STRUCTURED_FAST_PATH_ENV = "DATA_CURATION_STRUCTURED_LOCAL_FAST_PATH"
+_INPUT_KEYS = ("input", "prompt", "question", "content", "text", "utterance")
+_TARGET_KEYS = ("output", "answer", "label", "target", "label_text", "intent")
+
 
 def ingest_handoff_node(state: DataCurationState) -> dict[str, Any]:
     handoff = _load_handoff_payload(state.get("handoff"))
@@ -190,6 +194,70 @@ def build_result_node(state: DataCurationState) -> dict[str, Any]:
     return {"artifact_paths": artifact_paths, "result": result}
 
 
+def structured_local_handoff_result(raw_handoff: Any) -> dict[str, Any] | None:
+    """Curate already-structured Mode A records without calling the live extractor."""
+    if not _structured_fast_path_enabled():
+        return None
+
+    handoff = _load_handoff_payload(raw_handoff)
+    if str(handoff.get("mode_used") or "").upper() != "A":
+        return None
+
+    schema = derive_extraction_schema(handoff)
+    examples, rejected = _examples_from_structured_records(handoff, schema)
+    if not examples:
+        return None
+
+    valid, report, quality_notes = merge_and_validate_examples(
+        examples,
+        rejected,
+        schema,
+    )
+    output_dir = resolve_output_dir()
+    dataset, artifact_paths = write_standard_dataset(valid, output_dir)
+    manifest_path = write_run_manifest(
+        output_dir,
+        handoff=handoff,
+        schema=schema,
+        dataset=dataset,
+        validation_report=report,
+        artifact_paths=artifact_paths,
+    )
+    artifact_paths["manifest"] = manifest_path
+    human_readable_path = write_human_readable_summary(
+        output_dir,
+        handoff=handoff,
+        schema=schema,
+        dataset=dataset,
+        validation_report=report,
+        artifact_paths=artifact_paths,
+    )
+    artifact_paths["human_readable"] = human_readable_path
+
+    result = {
+        "dataset": dataset,
+        "mode_used": str(handoff.get("mode_used") or "unknown"),
+        "quality_notes": f"{quality_notes} Curated by deterministic structured local fast path.",
+        "validation_report": report,
+        "schema": schema,
+        "artifact_paths": artifact_paths,
+    }
+    result_path = write_result_bundle(Path(dataset["path"]), result)
+    artifact_paths["result"] = result_path
+    latest_pointer = update_latest_pointer(Path(dataset["path"]), artifact_paths)
+    artifact_paths["latest_run"] = latest_pointer
+    result["artifact_paths"] = artifact_paths
+    print(
+        "[data_curation] structured local fast path "
+        f"records={len(examples)} "
+        f"valid={len(valid)} "
+        f"train={dataset.get('train_size')} "
+        f"val={dataset.get('val_size')} "
+        f"test={dataset.get('test_size')}"
+    )
+    return result
+
+
 def _load_handoff_payload(raw_handoff: Any) -> dict[str, Any]:
     if isinstance(raw_handoff, dict):
         return raw_handoff
@@ -199,6 +267,80 @@ def _load_handoff_payload(raw_handoff: Any) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8"))
 
     raise TypeError("Data curation requires a handoff dict or path to a handoff JSON file.")
+
+
+def _structured_fast_path_enabled() -> bool:
+    raw_value = os.getenv(_STRUCTURED_FAST_PATH_ENV, "1").strip().lower()
+    return raw_value not in {"0", "false", "no", "off", "disabled"}
+
+
+def _examples_from_structured_records(
+    handoff: dict[str, Any],
+    schema: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    records = handoff.get("curation_payload", {}).get("records", [])
+    if not isinstance(records, list):
+        return [], [{"reason": "curation_payload_records_not_list"}]
+
+    examples: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    input_field = str((schema.get("input_fields") or ["input"])[0])
+    output_field = str((schema.get("output_fields") or ["output"])[0])
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            rejected.append({"reason": "record_not_object", "row": index})
+            continue
+        example = _structured_example_from_record(
+            record,
+            input_field=input_field,
+            output_field=output_field,
+        )
+        if example is None:
+            rejected.append(
+                {
+                    "reason": "missing_structured_input_or_output",
+                    "record_id": record.get("record_id"),
+                    "row": index,
+                }
+            )
+            continue
+        examples.append(example)
+    return examples, rejected
+
+
+def _structured_example_from_record(
+    record: dict[str, Any],
+    *,
+    input_field: str,
+    output_field: str,
+) -> dict[str, Any] | None:
+    user_text = _first_text(record, _INPUT_KEYS)
+    target_text = _first_text(record, _TARGET_KEYS)
+    if not user_text or not target_text:
+        return None
+
+    return {
+        "input": {input_field: user_text},
+        "output": {output_field: target_text},
+        "evidence_span": user_text[:500],
+        "confidence": 1.0,
+        "source_chunk_id": record.get("record_id"),
+        "source_doc_ids": [record.get("record_id")] if record.get("record_id") else [],
+        "source_locator": record.get("source_locator"),
+        "source_kind": record.get("source_kind") or "local",
+        "metadata": {
+            "extraction_method": "structured_local_fast_path",
+            "document_metadata": record.get("metadata", {}),
+        },
+    }
+
+
+def _first_text(record: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = record.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
 
 
 def _max_chunks_limit() -> int | None:

@@ -23,6 +23,15 @@ def _base_config() -> dict:
     }
 
 
+def _qa_config() -> dict:
+    config = _base_config()
+    config["training_procedure"] = {
+        **config["training_procedure"],
+        "task_type": "question-answering",
+    }
+    return config
+
+
 def test_data_curation_structures_examples_from_handoff_dict(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("DATA_CURATION_ARTIFACT_DIR", str(tmp_path / "artifacts"))
     from src.data_curation import extractor
@@ -98,6 +107,165 @@ def test_data_curation_structures_examples_from_handoff_dict(monkeypatch, tmp_pa
     assert result["schema"]["task_type"] == "text_classification"
     assert Path(result["artifact_paths"]["human_readable"]).exists()
     assert Path(result["artifact_paths"]["result"]).exists()
+
+
+def test_mode_a_structured_handoff_bypasses_live_extractor(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("DATA_CURATION_ARTIFACT_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.delenv("DATA_CURATION_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("DATA_CURATION_LLM_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    from src.data_curation import extractor
+
+    def fail_extract(_chunk, _schema):
+        raise AssertionError("Mode A structured rows should not call live extraction")
+
+    monkeypatch.setattr(extractor, "extract_examples_from_chunk", fail_extract)
+
+    handoff = {
+        "target_subagent": "data_curation",
+        "mode_used": "A",
+        "curation_payload": {
+            "records": [
+                {
+                    "record_id": "a_000001",
+                    "input": "Classify this target keyword: alpha",
+                    "output": "alpha",
+                    "content": "Classify this target keyword: alpha",
+                    "source_locator": "/tmp/train.jsonl",
+                    "source_kind": "local",
+                    "metadata": {"container_file_type": "jsonl"},
+                },
+                {
+                    "record_id": "a_000002",
+                    "input": "Classify this target keyword: beta",
+                    "output": "beta",
+                    "content": "Classify this target keyword: beta",
+                    "source_locator": "/tmp/train.jsonl",
+                    "source_kind": "local",
+                    "metadata": {"container_file_type": "jsonl"},
+                },
+            ]
+        },
+        "config": _base_config(),
+    }
+
+    result = invoke_data_curation_graph(handoff)
+
+    assert result["mode_used"] == "A"
+    assert result["validation_report"]["passed"] is True
+    assert "structured local fast path" in result["quality_notes"]
+    assert result["schema"]["label_space"] == ["alpha", "beta"]
+    assert result["dataset"]["training_format"] == "tinker_sft_input_output_jsonl"
+    assert result["dataset"]["record_schema"] == {
+        "input_field": "input",
+        "output_field": "output",
+        "metadata_field": "metadata",
+    }
+    assert Path(result["artifact_paths"]["manifest"]).exists()
+    assert Path(result["artifact_paths"]["result"]).exists()
+    dataset_dir = Path(result["dataset"]["path"])
+    rows = []
+    for path in (dataset_dir / "train.jsonl", dataset_dir / "val.jsonl", dataset_dir / "test.jsonl"):
+        rows.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line)
+    assert {row["output"] for row in rows} == {"alpha", "beta"}
+    assert all(isinstance(row["input"], str) for row in rows)
+
+
+def test_mode_a_structured_handoff_preserves_source_splits(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("DATA_CURATION_ARTIFACT_DIR", str(tmp_path / "artifacts"))
+
+    handoff = {
+        "target_subagent": "data_curation",
+        "mode_used": "A",
+        "curation_payload": {
+            "records": [
+                {
+                    "record_id": "a_train_000001",
+                    "input": "Question from train split",
+                    "output": "Train answer",
+                    "content": "Question from train split",
+                    "source_locator": "/tmp/train.jsonl",
+                    "source_kind": "local",
+                    "metadata": {"split": "train", "container_file_type": "jsonl"},
+                },
+                {
+                    "record_id": "a_val_000001",
+                    "input": "Question from validation split",
+                    "output": "Validation answer",
+                    "content": "Question from validation split",
+                    "source_locator": "/tmp/val.jsonl",
+                    "source_kind": "local",
+                    "metadata": {"split": "validation", "container_file_type": "jsonl"},
+                },
+                {
+                    "record_id": "a_test_000001",
+                    "input": "Question from test split",
+                    "output": "Test answer",
+                    "content": "Question from test split",
+                    "source_locator": "/tmp/test.jsonl",
+                    "source_kind": "local",
+                    "metadata": {"split": "test", "container_file_type": "jsonl"},
+                },
+            ]
+        },
+        "config": _base_config(),
+    }
+
+    result = invoke_data_curation_graph(handoff)
+
+    assert result["dataset"]["train_size"] == 1
+    assert result["dataset"]["val_size"] == 1
+    assert result["dataset"]["test_size"] == 1
+    dataset_dir = Path(result["dataset"]["path"])
+    train_rows = [
+        json.loads(line)
+        for line in (dataset_dir / "train.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    val_rows = [
+        json.loads(line)
+        for line in (dataset_dir / "val.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    test_rows = [
+        json.loads(line)
+        for line in (dataset_dir / "test.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    assert [row["input"] for row in train_rows] == ["Question from train split"]
+    assert [row["input"] for row in val_rows] == ["Question from validation split"]
+    assert [row["input"] for row in test_rows] == ["Question from test split"]
+
+
+def test_mode_a_open_ended_qa_does_not_derive_label_space(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("DATA_CURATION_ARTIFACT_DIR", str(tmp_path / "artifacts"))
+
+    records = [
+        {
+            "record_id": f"a_train_{idx:05d}",
+            "input": f"GSM8K-style question {idx}",
+            "output": f"Distinct worked answer {idx}",
+            "content": f"GSM8K-style question {idx}",
+            "source_locator": "/tmp/gsm8k.jsonl",
+            "source_kind": "local",
+            "metadata": {"split": "train", "container_file_type": "jsonl"},
+        }
+        for idx in range(30)
+    ]
+    handoff = {
+        "target_subagent": "data_curation",
+        "mode_used": "A",
+        "curation_payload": {"records": records},
+        "config": _qa_config(),
+    }
+
+    result = invoke_data_curation_graph(handoff)
+
+    assert result["schema"]["task_type"] == "question-answering"
+    assert result["schema"]["label_space"] == []
+    assert result["dataset"]["train_size"] == 30
+    assert result["validation_report"]["passed"] is True
 
 
 def test_data_curation_raises_without_llm_configuration(monkeypatch, tmp_path: Path):

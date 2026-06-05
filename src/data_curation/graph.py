@@ -10,6 +10,7 @@ from src.data_curation.nodes import (
     extract_structured_examples_node,
     ingest_handoff_node,
     merge_and_validate_node,
+    structured_local_handoff_result,
     write_dataset_node,
 )
 from src.types import DataCurationState
@@ -47,6 +48,10 @@ def build_data_curation_graph():
 
 
 def invoke_data_curation_graph(handoff: dict[str, Any] | str) -> dict[str, Any]:
+    structured_result = structured_local_handoff_result(handoff)
+    if structured_result is not None:
+        return structured_result
+
     graph = build_data_curation_graph()
     final_state = graph.invoke({"handoff": handoff})
     result = final_state.get("result")

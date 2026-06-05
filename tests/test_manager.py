@@ -4,6 +4,15 @@ import json
 import os
 import pytest
 from unittest.mock import MagicMock, patch
+from src.autoresearch.config import (
+    DEFAULT_SFT_BATCH_SIZE,
+    DEFAULT_SFT_LEARNING_RATE,
+    DEFAULT_SFT_LORA_ALPHA,
+    DEFAULT_SFT_LORA_RANK,
+    DEFAULT_SFT_MAX_SEQ_LENGTH,
+    DEFAULT_SFT_NUM_EPOCHS,
+    TrainingConfig,
+)
 from src.manager.manager import (
     _handoff_to_dataset_result,
     _parse_task_reasoning_response,
@@ -110,9 +119,44 @@ def test_reason_about_task_uses_local_fallback_without_anthropic_key(monkeypatch
     assert result["task_type"] == "text-classification"
     assert result["training_type"] == "SFT"
     assert result["suggested_base_model"] is None
-    assert result["hyperparameters"]["num_epochs"] == 1
-    assert result["hyperparameters"]["max_steps"] == 5
+    assert result["hyperparameters"]["learning_rate"] == DEFAULT_SFT_LEARNING_RATE
+    assert result["hyperparameters"]["batch_size"] == DEFAULT_SFT_BATCH_SIZE
+    assert result["hyperparameters"]["num_epochs"] == DEFAULT_SFT_NUM_EPOCHS
+    assert result["hyperparameters"]["max_seq_length"] == DEFAULT_SFT_MAX_SEQ_LENGTH
+    assert result["hyperparameters"]["lora_rank"] == DEFAULT_SFT_LORA_RANK
+    assert result["hyperparameters"]["lora_alpha"] == DEFAULT_SFT_LORA_ALPHA
+    assert "max_steps" not in result["hyperparameters"]
     assert "Local deterministic planner" in result["notes"]
+
+
+def test_reason_about_task_local_fallback_keeps_explicit_step_cap(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("MANAGER_REASONER", raising=False)
+    monkeypatch.setattr(
+        "anthropic.Anthropic",
+        lambda: pytest.fail("Anthropic should not be constructed in auto mode without a key"),
+    )
+
+    result = reason_about_task("Fine tune GSM8K for 500 steps with a hard cap", 9.5, True)
+
+    assert result["hyperparameters"]["max_steps"] == 500
+
+
+def test_training_config_defaults_match_tinker_cookbook_chat_sft_recipe():
+    config = TrainingConfig(model_name="Qwen/Qwen3.5-9B")
+
+    assert DEFAULT_SFT_LEARNING_RATE == 1e-4
+    assert DEFAULT_SFT_BATCH_SIZE == 256
+    assert DEFAULT_SFT_NUM_EPOCHS == 1
+    assert DEFAULT_SFT_MAX_SEQ_LENGTH == 16384
+    assert DEFAULT_SFT_LORA_RANK == 32
+    assert config.learning_rate == DEFAULT_SFT_LEARNING_RATE
+    assert config.batch_size == DEFAULT_SFT_BATCH_SIZE
+    assert config.batch_size != 1
+    assert config.num_epochs == DEFAULT_SFT_NUM_EPOCHS
+    assert config.max_seq_length == DEFAULT_SFT_MAX_SEQ_LENGTH
+    assert config.lora_rank == DEFAULT_SFT_LORA_RANK
+    assert config.lora_alpha == DEFAULT_SFT_LORA_ALPHA
 
 
 def test_reason_about_task_local_mode_overrides_available_key(monkeypatch):
@@ -395,6 +439,46 @@ def _make_orchestrate_state():
     }
 
 
+def _trainable_dataset_result(tmp_path):
+    dataset_path = tmp_path / "train.jsonl"
+    dataset_path.write_text('{"input": "x", "output": "1"}\n')
+    return {
+        "dataset": {
+            "path": str(dataset_path),
+            "format": "jsonl",
+            "train_size": 1,
+            "val_size": 0,
+            "test_size": 0,
+        },
+        "mode_used": "B",
+        "quality_notes": "mocked trainable curation result",
+        "validation_report": {
+            "passed": True,
+            "issues": [],
+            "sample_accuracy_estimate": 1.0,
+        },
+    }
+
+
+def _untrainable_dataset_result():
+    return {
+        "dataset": {
+            "path": "",
+            "format": "jsonl",
+            "train_size": 0,
+            "val_size": 0,
+            "test_size": 0,
+        },
+        "mode_used": "C",
+        "quality_notes": "mocked untrainable curation result",
+        "validation_report": {
+            "passed": False,
+            "issues": ["raw web pages require structuring before training"],
+            "sample_accuracy_estimate": 0.0,
+        },
+    }
+
+
 def test_orchestrate_node_returns_trained_model(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
@@ -413,6 +497,8 @@ def test_orchestrate_node_returns_trained_model(tmp_path, monkeypatch):
 
     with patch("src.data_generator.graph.invoke_data_generator_graph",
                return_value=fake_handoff), \
+         patch("src.data_curation.graph.invoke_data_curation_graph",
+               return_value=_trainable_dataset_result(tmp_path)), \
          patch("src.decision_engine.decision_engine.run_decision_engine") as mock_de, \
          patch("src.autoresearch.autoresearch.invoke_autoresearch_graph",
                return_value=fake_result), \
@@ -425,11 +511,12 @@ def test_orchestrate_node_returns_trained_model(tmp_path, monkeypatch):
             "lora_config": None,
             "estimated_cost": 1.0,
             "estimated_time_min": 10,
-            "training_script_path": str(tmp_path / "train.py"),
             "eval_metric": "accuracy",
+            "backend": "tinker_sft",
+            "dataset_path": str(tmp_path / "train.jsonl"),
+            "dataset": {"path": str(tmp_path / "train.jsonl"), "format": "jsonl",
+                        "train_size": 1, "val_size": 0, "test_size": 0},
         }
-        # write a dummy script so autoresearch doesn't choke
-        (tmp_path / "train.py").write_text("print('ok')")
         mock_de.return_value = mock_plan
 
         state = _make_orchestrate_state()
@@ -462,6 +549,8 @@ def test_orchestrate_node_stops_before_training_on_untrainable_dataset(tmp_path,
 
     with patch("src.data_generator.graph.invoke_data_generator_graph",
                return_value=fake_handoff), \
+         patch("src.data_curation.graph.invoke_data_curation_graph",
+               return_value=_untrainable_dataset_result()), \
          patch("src.decision_engine.decision_engine.run_decision_engine") as mock_de, \
          patch("src.autoresearch.autoresearch.invoke_autoresearch_graph") as mock_ar, \
          patch("src.observability.observability.log_event"):

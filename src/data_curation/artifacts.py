@@ -67,16 +67,29 @@ def write_human_readable_summary(
         "## Dataset",
         "",
         f"- Format: `{dataset.get('format')}`",
+        f"- Training format: `{dataset.get('training_format', 'jsonl')}`",
         f"- Path: `{dataset.get('path')}`",
         f"- Train rows: `{dataset.get('train_size')}`",
         f"- Val rows: `{dataset.get('val_size')}`",
         f"- Test rows: `{dataset.get('test_size')}`",
-        "",
-        "## Validation",
-        "",
-        f"- Passed: `{validation_report.get('passed')}`",
-        f"- Sample accuracy estimate: `{validation_report.get('sample_accuracy_estimate')}`",
     ]
+    record_schema = dataset.get("record_schema")
+    if isinstance(record_schema, dict):
+        lines.extend(
+            [
+                f"- Training input field: `{record_schema.get('input_field', 'input')}`",
+                f"- Training output field: `{record_schema.get('output_field', 'output')}`",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## Validation",
+            "",
+            f"- Passed: `{validation_report.get('passed')}`",
+            f"- Sample accuracy estimate: `{validation_report.get('sample_accuracy_estimate')}`",
+        ]
+    )
     issues = validation_report.get("issues", [])
     if issues:
         lines.extend(["", "## Issues", ""])
