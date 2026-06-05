@@ -8,6 +8,7 @@ interface FinalizedDataSample {
   label: string;
   sourceKind: string;
   sourceLabel: string;
+  sourceFullLabel?: string;
   sourceUrl?: string;
   sourceQuery?: string;
 }
@@ -15,11 +16,72 @@ interface FinalizedDataSample {
 interface Props {
   state: TrainingState;
   subtitle?: string;
+  collapsed?: boolean;
 }
 
-export default function FinalizedDataPanel({ state, subtitle }: Props) {
+function stringifyField(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value && typeof value === 'object') {
+    const objectValue = value as Record<string, unknown>;
+    for (const key of ['text', 'input', 'prompt', 'question', 'content', 'label', 'output', 'answer', 'target']) {
+      const nested = objectValue[key];
+      if (typeof nested === 'string' && nested.trim()) return nested;
+      if (typeof nested === 'number' || typeof nested === 'boolean') return String(nested);
+    }
+    return JSON.stringify(value);
+  }
+  return '';
+}
+
+function textFromRow(row: {
+  input?: unknown;
+  prompt?: unknown;
+  question?: unknown;
+  content?: unknown;
+  messages?: Array<{ role?: string; content?: unknown }>;
+}): string {
+  for (const value of [row.input, row.prompt, row.question, row.content]) {
+    const text = stringifyField(value).trim();
+    if (text) return text;
+  }
+  const userMessage = row.messages?.find(message => message.role === 'user');
+  return stringifyField(userMessage?.content).trim();
+}
+
+function labelFromRow(row: {
+  output?: unknown;
+  label?: unknown;
+  answer?: unknown;
+  target?: unknown;
+  messages?: Array<{ role?: string; content?: unknown }>;
+}): string {
+  for (const value of [row.output, row.label, row.answer, row.target]) {
+    const label = stringifyField(value).trim();
+    if (label) return label;
+  }
+  const assistantMessage = [...(row.messages ?? [])].reverse().find(message => message.role === 'assistant');
+  return stringifyField(assistantMessage?.content).trim();
+}
+
+function compactSourceLabel(value: string): string {
+  if (!value) return 'unknown';
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      return new URL(value).hostname;
+    } catch {
+      return value;
+    }
+  }
+  const normalized = value.replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : value;
+}
+
+export default function FinalizedDataPanel({ state, subtitle, collapsed = false }: Props) {
   const [dataSamples, setDataSamples] = useState<FinalizedDataSample[]>([]);
   const [dataPreviewError, setDataPreviewError] = useState<string | null>(null);
+  const [isOpen, setIsOpen] = useState(!collapsed);
   const artifactFiles = state.artifacts?.files.filter(file => file.exists) ?? [];
   const curationTrainArtifact = artifactFiles.find(file => file.name === 'curation_train' && file.downloadPath);
   const curationValArtifact = artifactFiles.find(file => file.name === 'curation_val' && file.downloadPath);
@@ -60,13 +122,21 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
             const rows = text.split('\n').filter(Boolean);
             const samples = rows.slice(0, 2).map(line => {
               const parsed = JSON.parse(line) as {
-                input?: { text?: string };
-                output?: { label?: string };
+                input?: unknown;
+                output?: unknown;
+                prompt?: unknown;
+                question?: unknown;
+                content?: unknown;
+                label?: unknown;
+                answer?: unknown;
+                target?: unknown;
+                messages?: Array<{ role?: string; content?: unknown }>;
                 source_kind?: string;
                 source_locator?: string;
                 metadata?: {
                   document_metadata?: {
                     source_type?: string | null;
+                    source_path?: string | null;
                     url?: string | null;
                     title?: string | null;
                     domain?: string | null;
@@ -76,16 +146,18 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
               };
               const documentMetadata = parsed.metadata?.document_metadata;
               const sourceKind = documentMetadata?.source_type ?? parsed.source_kind ?? 'unknown';
-              const sourceLabel = documentMetadata?.title
+              const rawSourceLabel = documentMetadata?.title
                 ?? documentMetadata?.domain
+                ?? documentMetadata?.source_path
                 ?? parsed.source_locator
                 ?? 'unknown';
               return {
                 split,
-                text: parsed.input?.text ?? '',
-                label: parsed.output?.label ?? '',
+                text: textFromRow(parsed),
+                label: labelFromRow(parsed),
                 sourceKind,
-                sourceLabel,
+                sourceLabel: compactSourceLabel(rawSourceLabel),
+                sourceFullLabel: rawSourceLabel,
                 sourceUrl: documentMetadata?.url ?? undefined,
                 sourceQuery: documentMetadata?.query ?? undefined,
               } satisfies FinalizedDataSample;
@@ -129,7 +201,12 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
   };
 
   return (
-    <div
+    <details
+      open={isOpen}
+      onToggle={event => {
+        const nextOpen = event.currentTarget.open;
+        setIsOpen(current => current === nextOpen ? current : nextOpen);
+      }}
       style={{
         borderTop: '0.5px solid var(--border)',
         paddingTop: '1rem',
@@ -137,12 +214,30 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
         textAlign: 'left',
       }}
     >
-      <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.35rem' }}>
-        Finalized Training Data
-      </p>
+      <summary
+        style={{
+          cursor: 'pointer',
+          fontSize: '12px',
+          color: 'var(--text-primary)',
+          fontWeight: 600,
+          marginBottom: isOpen ? '0.75rem' : 0,
+        }}
+      >
+        Finalized Training Data{' '}
+        <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>
+          ({totalFinalizedRows || '—'} rows)
+        </span>
+      </summary>
+      {isOpen ? (
+        <>
       {subtitle ? (
         <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
           {subtitle}
+        </p>
+      ) : null}
+      {dataSamples.length > 0 ? (
+        <p style={{ fontSize: '12px', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
+          Showing {dataSamples.length} of {totalFinalizedRows} finalized dataset rows. Training uses the train split; val/test rows are retained for evaluation or inspection when the runner supports them.
         </p>
       ) : null}
       {sourceReportArtifact?.downloadPath ? (
@@ -207,7 +302,7 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: '72px 88px 220px 1fr',
+              gridTemplateColumns: '72px 88px minmax(140px, 220px) 1fr',
               gap: '0.75rem',
               padding: '0.625rem 0.75rem',
               borderBottom: '0.5px solid var(--border)',
@@ -227,7 +322,7 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
               key={`${row.split}-${index}`}
               style={{
                 display: 'grid',
-                gridTemplateColumns: '72px 88px 220px 1fr',
+                gridTemplateColumns: '72px 88px minmax(140px, 220px) 1fr',
                 gap: '0.75rem',
                 padding: '0.75rem',
                 borderBottom: index === dataSamples.length - 1 ? 'none' : '0.5px solid var(--border-subtle)',
@@ -237,7 +332,10 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
               <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{row.split}</span>
               <code style={{ fontSize: '11px', color: 'var(--accent)' }}>{row.label || '—'}</code>
               <div style={{ display: 'grid', gap: '0.2rem' }}>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                <code
+                  title={row.sourceFullLabel || row.sourceLabel || 'unknown'}
+                  style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
+                >
                   {row.sourceLabel || 'unknown'}
                 </code>
                 <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
@@ -262,6 +360,8 @@ export default function FinalizedDataPanel({ state, subtitle }: Props) {
           ))}
         </div>
       ) : null}
-    </div>
+        </>
+      ) : null}
+    </details>
   );
 }

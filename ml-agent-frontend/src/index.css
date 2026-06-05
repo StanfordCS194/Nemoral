@@ -39,10 +39,31 @@ body {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
 
+.recharts-wrapper,
+.recharts-surface {
+  outline: none;
+}
+
 /* Responsive: stack 2-col grids on mobile */
 @media (max-width: 768px) {
   .two-col-grid { grid-template-columns: 1fr !important; }
   .metrics-grid { grid-template-columns: repeat(2, 1fr) !important; }
+  .autoresearch-detail-grid {
+    grid-template-columns: 1fr !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .artifact-deliverable-row,
+  .artifact-developer-row {
+    grid-template-columns: 1fr !important;
+  }
+  .artifact-deliverable-header {
+    display: none !important;
+  }
+  .artifact-actions {
+    justify-content: flex-start !important;
+    width: auto !important;
+  }
 }
 
 .btn-primary {

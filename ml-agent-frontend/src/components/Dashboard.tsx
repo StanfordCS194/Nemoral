@@ -1,25 +1,19 @@
-import { resolveApiHref } from '../api/runs';
+import { useMemo, useState } from 'react';
 import type { TrainingState } from '../types';
 import PipelineProgress from './PipelineProgress';
-import MetricsGrid from './MetricsGrid';
-import MetricsChart from './MetricsChart';
-import IterationsList from './IterationsList';
+import AutoResearchExplorer from './AutoResearchExplorer';
 import ActivityLog from './ActivityLog';
 import FinalResults from './FinalResults';
 import FinalizedDataPanel from './FinalizedDataPanel';
-import {
-  formatPrimaryMetric,
-  iterationMetricValue,
-  metricPointValue,
-  primaryMetricLabel,
-  shortMetricLabel,
-} from '../utils/metricDisplay';
+import RunArtifactsPanel from './RunArtifactsPanel';
+import { formatPrimaryMetric, primaryMetricLabel } from '../utils/metricDisplay';
 
 interface Props {
   state: TrainingState;
   onReset: () => void;
   onCancel: () => void;
   onApprove: () => void;
+  onRefresh: () => void | Promise<void>;
 }
 
 const headerStyle: React.CSSProperties = {
@@ -109,6 +103,56 @@ function backendLabel(value?: string | null) {
   return value ? titleCaseToken(value) : null;
 }
 
+function confirmStartNewRun(onReset: () => void) {
+  const confirmed = window.confirm(
+    'This will clear the current dashboard view. You will not be able to return to this run from the UI unless you saved the run id/artifacts. Continue?'
+  );
+  if (confirmed) onReset();
+}
+
+function exportRunSnapshot(state: TrainingState) {
+  const snapshot = {
+    prompt: state.prompt,
+    budget: state.budget,
+    taskType: state.taskType,
+    dataPath: state.dataPath ?? null,
+    costSpent: state.costSpent,
+    iterations: state.iterations,
+    metrics: state.metrics,
+    logs: state.logs,
+    artifacts: state.artifacts ?? null,
+    metricRuns: state.metricRuns ?? [],
+    result: state.result ?? null,
+    provenance: state.provenance ?? null,
+  };
+  const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'run-snapshot.json';
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function isTerminalRunStatus(status?: string | null) {
+  const normalized = (status ?? '').toUpperCase();
+  return normalized === 'CANCELLED' || normalized === 'FAILED';
+}
+
+function isPendingRunStatus(status?: string | null) {
+  const normalized = (status ?? '').toUpperCase();
+  return normalized === 'RUNNING' || normalized === 'PENDING';
+}
+
+function preferredTerminalMetricRunId(metricRuns: TrainingState['metricRuns']) {
+  const ordered = [...(metricRuns ?? [])].reverse();
+  const latestKept = ordered.find(run => (run.status ?? '').toUpperCase() === 'KEPT');
+  if (latestKept) return latestKept.id;
+  const baseline = ordered.find(run => run.kind === 'baseline');
+  if (baseline) return baseline.id;
+  return ordered.find(run => !isTerminalRunStatus(run.status) && !isPendingRunStatus(run.status))?.id ?? ordered[0]?.id ?? null;
+}
+
 function ProvenanceBadges({ state }: { state: TrainingState }) {
   const provenance = state.provenance;
   if (!provenance) return null;
@@ -155,163 +199,125 @@ function ProvenanceBadges({ state }: { state: TrainingState }) {
   );
 }
 
-function TerminalArtifacts({ state, onReset }: { state: TrainingState; onReset: () => void; onCancel: () => void }) {
-  const isFailed = state.status === 'failed';
-  const tone = isFailed ? 'var(--danger)' : 'var(--warning)';
-  const lastMetric = state.metrics[state.metrics.length - 1];
-  const bestIter = state.iterations.find(i => i.status === 'KEPT') ?? state.iterations[0];
-  const artifactFiles = state.artifacts?.files.filter(file => file.exists) ?? [];
-  const checkpointEntries = Object.entries(state.artifacts?.checkpoints ?? {}).filter(([, value]) => value);
-  const bestLabel = primaryMetricLabel(bestIter?.primaryMetricLabel ?? lastMetric?.primaryMetricLabel);
-  const latestLabel = primaryMetricLabel(lastMetric?.primaryMetricLabel ?? bestLabel);
-  const compactPath = (value?: string | null) => {
-    if (!value) return '—';
-    if (value.length <= 72) return value;
-    return `…${value.slice(-69)}`;
-  };
-  const results = [
-    {
-      key: 'checkpoint-score',
-      label: `Checkpoint ${shortMetricLabel(bestLabel)}`,
-      value: formatPrimaryMetric(iterationMetricValue(bestIter), bestLabel),
-    },
-    {
-      key: 'latest-primary-score',
-      label: latestLabel,
-      value: formatPrimaryMetric(metricPointValue(lastMetric), latestLabel),
-    },
-    { key: 'budget-used', label: 'Budget Used', value: `$${state.costSpent.toFixed(2)}` },
-  ];
+function formatUpdateTime(value?: string | null) {
+  if (!value) return '—';
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function formatPreviewCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const mode = typeof record.mode === 'string' ? record.mode : null;
+    const sourcePath = typeof record.source_path === 'string'
+      ? record.source_path.split('/').filter(Boolean).pop()
+      : null;
+    const source = typeof record.source === 'string' ? record.source : null;
+    const summary = [
+      mode ? `mode=${mode}` : null,
+      sourcePath ? `source=${sourcePath}` : source ? `source=${source}` : null,
+    ].filter(Boolean);
+    if (summary.length) return summary.join('; ');
+  }
+  try {
+    const json = JSON.stringify(value);
+    return json.length > 180 ? `${json.slice(0, 177)}...` : json;
+  } catch {
+    return String(value);
+  }
+}
+
+function formatPreviewCellTitle(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function TinkerTrainingProgress({ state }: { state: TrainingState }) {
+  const progress = state.trainingProgress;
+  if (!progress || progress.currentStep <= 0) return null;
+
+  const maxSteps = progress.maxSteps ?? null;
+  const pct = typeof progress.percentComplete === 'number'
+    ? progress.percentComplete
+    : maxSteps
+      ? Math.min(100, (progress.currentStep / maxSteps) * 100)
+      : null;
+  const scoreLabel = primaryMetricLabel(progress.latestPrimaryMetricLabel);
+  const scoreText = formatPrimaryMetric(progress.latestPrimaryMetric, scoreLabel);
+  const stepText = maxSteps ? `${progress.currentStep} / ${maxSteps}` : String(progress.currentStep);
 
   return (
     <section
       style={{
         background: 'var(--bg-surface)',
-        border: `0.5px solid ${tone}`,
+        border: '0.5px solid var(--border)',
         borderRadius: 'var(--radius)',
-        padding: '1.5rem',
+        padding: '0.875rem 1rem',
         marginBottom: '1.5rem',
       }}
-      aria-label={isFailed ? 'Failed run artifacts' : 'Cancelled run artifacts'}
+      aria-label="Tinker training progress"
     >
-      <div style={{ marginBottom: '1.25rem', textAlign: 'center' }}>
-        <span style={{
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '0.4rem',
-          fontSize: '11px',
-          fontWeight: 600,
-          letterSpacing: '0.1em',
-          color: tone,
-          background: 'var(--bg-elevated)',
-          border: `0.5px solid ${tone}`,
-          borderRadius: '4px',
-          padding: '3px 10px',
-          marginBottom: '0.75rem',
-        }}>
-          {isFailed ? 'FAILED RUN ARTIFACTS' : 'CANCELLED RUN ARTIFACTS'}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', marginBottom: '0.625rem' }}>
+        <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>Tinker training steps</span>
+        <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+          {stepText}
+          {pct !== null ? ` (${pct.toFixed(0)}%)` : ''}
         </span>
-        <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
-          {isFailed
-            ? 'This run failed before completion. Any checkpoint metrics and downloadable files produced before failure are still available.'
-            : 'This run was cancelled before completion. The latest checkpoint metrics and downloadable files are still available.'}
-        </p>
       </div>
-
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(3, 1fr)',
-        gap: '12px',
-        marginBottom: '1.5rem',
-      }}>
-        {results.map(({ key, label, value }) => (
-          <div key={key} style={{
-            background: 'var(--bg-elevated)',
-            border: '0.5px solid var(--border)',
-            borderRadius: '6px',
-            padding: '0.75rem',
-            textAlign: 'center',
-          }}>
-            <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.25rem' }}>{label}</p>
-            <p style={{ fontSize: '22px', fontWeight: 500, color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums' }}>{value}</p>
-          </div>
-        ))}
-      </div>
-
-      <div style={{
-        borderTop: '0.5px solid var(--border)',
-        paddingTop: '1rem',
-        marginBottom: '1.5rem',
-      }}>
-        <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
-          Available Files
-        </p>
-        <div style={{ display: 'grid', gap: '0.4rem' }}>
-          {state.artifacts?.modelPath && (
-            <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem', alignItems: 'center' }}>
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Model</span>
-              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {compactPath(state.artifacts.modelPath)}
-              </code>
-            </div>
-          )}
-          {artifactFiles.map(file => {
-            const href = resolveApiHref(file.downloadPath);
-            return (
-              <div
-                key={file.downloadPath ?? file.path ?? file.name}
-                style={{ display: 'grid', gridTemplateColumns: '96px 1fr auto', gap: '0.75rem', alignItems: 'center' }}
-              >
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{file.label}</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {compactPath(file.path)}
-                </code>
-                {href && (
-                  <a
-                    href={href}
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{ fontSize: '11px', color: 'var(--accent)', textDecoration: 'none' }}
-                  >
-                    Open
-                  </a>
-                )}
-              </div>
-            );
-          })}
-          {checkpointEntries.map(([key, value]) => (
-            <div key={key} style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem', alignItems: 'center' }}>
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{key}</span>
-              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {String(value)}
-              </code>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div style={{ display: 'flex', justifyContent: 'center' }}>
-        <button
-          onClick={onReset}
+      {pct !== null ? (
+        <div
           style={{
-            padding: '0.5rem 1rem',
-            background: 'transparent',
-            border: '0.5px solid var(--border)',
-            borderRadius: '6px',
-            color: 'var(--text-secondary)',
-            fontSize: '13px',
-            cursor: 'pointer',
-            fontFamily: 'inherit',
+            height: 6,
+            background: 'var(--bg-elevated)',
+            borderRadius: 3,
+            overflow: 'hidden',
+            marginBottom: '0.625rem',
           }}
-          aria-label="Try another training run"
+          role="progressbar"
+          aria-valuenow={pct}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-label="Tinker training step progress"
         >
-          Try Another
-        </button>
+          <div
+            style={{
+              width: `${pct}%`,
+              height: '100%',
+              background: 'var(--success)',
+              borderRadius: 3,
+              transition: 'width 0.5s ease',
+            }}
+          />
+        </div>
+      ) : null}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))',
+          gap: '0.75rem',
+          fontSize: '12px',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <span>Latest train CE/token: <code style={{ color: 'var(--text-primary)' }}>{progress.latestLoss?.toFixed(4) ?? '—'}</code></span>
+        <span>{scoreLabel === 'Primary Score' ? 'Validation score' : scoreLabel}: <code style={{ color: 'var(--text-primary)' }}>{scoreText}</code></span>
+        <span>Last update: <code style={{ color: 'var(--text-primary)' }}>{formatUpdateTime(progress.lastUpdateTime)}</code></span>
       </div>
     </section>
   );
 }
-
 
 function DataApprovalPanel({ state, onApprove, onCancel }: { state: TrainingState; onApprove: () => void; onCancel: () => void }) {
   const preview = state.dataPreview;
@@ -368,11 +374,15 @@ function DataApprovalPanel({ state, onApprove, onCancel }: { state: TrainingStat
               <tbody>
                 {preview.sample_records.map((row: Record<string, unknown>, i: number) => (
                   <tr key={i} style={{ borderBottom: '0.5px solid var(--border-subtle)' }}>
-                    {cols.map((col: string) => (
-                      <td key={col} style={{ padding: '6px 10px', color: 'var(--text-secondary)', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {String(row[col] ?? '')}
+                    {cols.map((col: string) => {
+                      const displayValue = formatPreviewCell(row[col]);
+                      const titleValue = formatPreviewCellTitle(row[col]);
+                      return (
+                      <td key={col} title={titleValue} style={{ padding: '6px 10px', color: 'var(--text-secondary)', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {displayValue}
                       </td>
-                    ))}
+                      );
+                    })}
                   </tr>
                 ))}
               </tbody>
@@ -393,7 +403,24 @@ function DataApprovalPanel({ state, onApprove, onCancel }: { state: TrainingStat
   );
 }
 
-export default function Dashboard({ state, onReset, onCancel, onApprove }: Props) {
+export default function Dashboard({ state, onReset, onCancel, onApprove, onRefresh }: Props) {
+  const metricRuns = useMemo(
+    () => (state.metricRuns ?? []).filter(run => run.metrics.length > 0),
+    [state.metricRuns],
+  );
+  const [selectedMetricRunId, setSelectedMetricRunId] = useState<string | null>(null);
+  const effectiveSelectedMetricRunId = useMemo(() => {
+    if (!metricRuns.length) return null;
+    if (selectedMetricRunId && metricRuns.some(run => run.id === selectedMetricRunId)) {
+      return selectedMetricRunId;
+    }
+    if (state.status === 'complete' || state.status === 'cancelled' || state.status === 'failed') {
+      return preferredTerminalMetricRunId(metricRuns);
+    }
+    const latestRunning = [...metricRuns].reverse().find(run => run.status === 'RUNNING');
+    return (latestRunning ?? metricRuns[metricRuns.length - 1]).id;
+  }, [metricRuns, selectedMetricRunId, state.status]);
+
   const canCancel = state.status === 'running' || state.status === 'awaiting_approval' || state.status === 'cancelling';
   const hasCancelledArtifacts = state.status === 'cancelled' && Boolean(state.artifacts);
   const hasTerminalArtifacts = (state.status === 'cancelled' || state.status === 'failed') && Boolean(state.artifacts);
@@ -447,7 +474,7 @@ export default function Dashboard({ state, onReset, onCancel, onApprove }: Props
             </button>
           ) : (
             <button
-              onClick={onReset}
+              onClick={() => confirmStartNewRun(onReset)}
               style={{
                 padding: '4px 10px',
                 background: 'transparent',
@@ -458,16 +485,16 @@ export default function Dashboard({ state, onReset, onCancel, onApprove }: Props
                 cursor: 'pointer',
                 fontFamily: 'inherit',
               }}
-              aria-label="Reset training"
+              aria-label="Start a new training run"
             >
-              Reset
+              Start New Run
             </button>
           )}
         </div>
       </header>
 
       {/* Main content */}
-      <main style={{ maxWidth: '1200px', margin: '0 auto', padding: '1.5rem' }}>
+      <main style={{ maxWidth: '1200px', margin: '0 auto', padding: '1.5rem', overflowX: 'hidden' }}>
         {/* Prompt summary */}
         <div style={{
           background: 'var(--bg-surface)',
@@ -481,7 +508,7 @@ export default function Dashboard({ state, onReset, onCancel, onApprove }: Props
           alignItems: 'center',
         }}>
           <span style={{ fontSize: '12px', color: 'var(--text-muted)', flexShrink: 0 }}>Objective</span>
-          <span style={{ fontSize: '13px', color: 'var(--text-secondary)', flex: 1 }}>{state.prompt}</span>
+          <span style={{ fontSize: '13px', color: 'var(--text-secondary)', flex: 1, minWidth: 0, wordBreak: 'break-word' }}>{state.prompt}</span>
           {state.dataPath && (
             <span style={{
               fontSize: '11px',
@@ -514,7 +541,13 @@ export default function Dashboard({ state, onReset, onCancel, onApprove }: Props
         <ProvenanceBadges state={state} />
 
         {/* Pipeline + budget */}
-        <PipelineProgress stages={state.stages} costSpent={state.costSpent} budget={state.budget} />
+        <PipelineProgress
+          stages={state.stages}
+          costSpent={state.costSpent}
+          budget={state.budget}
+          costDetails={state.costDetails}
+        />
+        {metricRuns.length === 0 ? <TinkerTrainingProgress state={state} /> : null}
 
         {/* Data approval gate */}
         {state.status === 'awaiting_approval' && (
@@ -563,19 +596,14 @@ export default function Dashboard({ state, onReset, onCancel, onApprove }: Props
           </section>
         )}
 
-        {/* 4 metric cards */}
-        <MetricsGrid metrics={state.metrics} costSpent={state.costSpent} budget={state.budget} />
-
-        {/* 2-col: chart + iterations */}
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
-          gap: '12px',
-          marginBottom: '1.5rem',
-        }}>
-          <MetricsChart metrics={state.metrics} />
-          <IterationsList iterations={state.iterations} />
-        </div>
+        <AutoResearchExplorer
+          metricRuns={metricRuns}
+          iterations={state.iterations}
+          status={state.status}
+          trainingProgress={state.trainingProgress}
+          selectedRunId={effectiveSelectedMetricRunId}
+          onSelectRun={setSelectedMetricRunId}
+        />
 
         {/* Activity log */}
         <ActivityLog logs={state.logs} />
@@ -599,9 +627,30 @@ export default function Dashboard({ state, onReset, onCancel, onApprove }: Props
 
         {/* Final results */}
         {state.status === 'complete' && (
-          <FinalResults state={state} onReset={onReset} />
+          <FinalResults state={state} onReset={onReset} onRefresh={onRefresh} />
         )}
-        {hasTerminalArtifacts && <TerminalArtifacts state={state} onReset={onReset} onCancel={onCancel} />}
+        {hasTerminalArtifacts && (
+          <section
+            style={{
+              background: 'var(--bg-surface)',
+              border: `0.5px solid ${state.status === 'failed' ? 'var(--danger)' : 'var(--warning)'}`,
+              borderRadius: 'var(--radius)',
+              padding: '1.25rem',
+              marginBottom: '1.5rem',
+            }}
+            aria-label={state.status === 'failed' ? 'Failed run artifacts' : 'Cancelled run artifacts'}
+          >
+            <div style={{ marginBottom: '0.75rem' }}>
+              <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginBottom: '0.2rem' }}>
+                {state.status === 'failed' ? 'Failed run artifacts' : 'Cancelled run artifacts'}
+              </p>
+              <p style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                Artifact links point to the best usable completed checkpoint when one exists; partial terminal candidates are kept out of the primary download set.
+              </p>
+            </div>
+            <RunArtifactsPanel state={state} onExportSnapshot={() => exportRunSnapshot(state)} />
+          </section>
+        )}
       </main>
     </div>
   );

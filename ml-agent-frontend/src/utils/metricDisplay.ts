@@ -8,7 +8,7 @@ export function primaryMetricLabel(label?: string | null): string {
 
 export function metricPointValue(metric?: MetricPoint | null): number | null {
   if (!metric) return null;
-  return metric.primaryMetric ?? metric.accuracy ?? null;
+  return metric.primaryMetric ?? null;
 }
 
 export function iterationMetricValue(iteration?: Iteration | null): number | null {
@@ -31,4 +31,3 @@ export function formatPrimaryMetric(value: number | null | undefined, label?: st
   }
   return value.toFixed(3);
 }
-

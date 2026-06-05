@@ -1,62 +1,34 @@
 import { useState } from 'react';
-import { inferRun, resolveApiHref, type RunInferenceResponse } from '../api/runs';
+import { inferRun, type RunInferenceResponse } from '../api/runs';
 import type { TrainingState } from '../types';
-import {
-  formatPrimaryMetric,
-  iterationMetricValue,
-  metricPointValue,
-  primaryMetricLabel,
-  shortMetricLabel,
-} from '../utils/metricDisplay';
 import FinalizedDataPanel from './FinalizedDataPanel';
-import Tooltip from './Tooltip';
+import RunArtifactsPanel from './RunArtifactsPanel';
 
 interface Props {
   state: TrainingState;
   onReset: () => void;
+  onRefresh: () => void | Promise<void>;
 }
 
-const RESULT_TOOLTIPS: Record<string, { label: string; body: string }> = {
-  score: {
-    label: 'Primary Metric',
-    body: 'The higher-is-better score returned by the evaluation step. Tinker SFT runs report the normalized primary score derived from validation loss.',
-  },
-  'Budget Used': {
-    label: 'Budget Accounted',
-    body: 'The amount counted against this run\'s budget cap. Dry-run and no-spend runs use reserved or estimated budget, not provider-billed spend.',
-  },
-};
-type ResultTooltipKey = keyof typeof RESULT_TOOLTIPS;
+function confirmStartNewRun(onReset: () => void) {
+  const confirmed = window.confirm(
+    'This will clear the current dashboard view. You will not be able to return to this run from the UI unless you saved the run id/artifacts. Continue?'
+  );
+  if (confirmed) onReset();
+}
 
-export default function FinalResults({ state, onReset }: Props) {
+export default function FinalResults({ state, onReset, onRefresh }: Props) {
   const [inferenceInput, setInferenceInput] = useState('');
   const [inferenceResult, setInferenceResult] = useState<RunInferenceResponse | null>(null);
   const [inferenceError, setInferenceError] = useState<string | null>(null);
   const [isInferring, setIsInferring] = useState(false);
-  const lastMetric = state.metrics[state.metrics.length - 1];
-  const bestIter = state.iterations.find(i => i.status === 'KEPT') ?? state.iterations[0];
-  const artifactFiles = state.artifacts?.files.filter(file => file.exists) ?? [];
-  const checkpointEntries = Object.entries(state.artifacts?.checkpoints ?? {}).filter(([, value]) => value);
-  const bestLabel = primaryMetricLabel(bestIter?.primaryMetricLabel ?? lastMetric?.primaryMetricLabel);
-  const finalScoreLabel = `Final ${shortMetricLabel(bestLabel)}`;
-  const latestLabel = primaryMetricLabel(lastMetric?.primaryMetricLabel ?? bestLabel);
-  const finalScoreValue = bestIter ? iterationMetricValue(bestIter) : metricPointValue(lastMetric);
-  const diaryArtifact = artifactFiles.find(file => file.name === 'diary' && file.downloadPath);
-  const diaryHref = resolveApiHref(diaryArtifact?.downloadPath);
-  const hasInference = Boolean(state.runId && checkpointEntries.some(([key]) => key === 'sampler_path'));
-  const samplerPath = typeof state.artifacts?.checkpoints?.sampler_path === 'string'
-    ? state.artifacts.checkpoints.sampler_path
+  const checkpoints = state.artifacts?.checkpoints ?? {};
+  const samplerPath = typeof checkpoints.sampler_path === 'string'
+    ? checkpoints.sampler_path
     : null;
-  const statePath = typeof state.artifacts?.checkpoints?.state_path === 'string'
-    ? state.artifacts.checkpoints.state_path
-    : null;
-  const modelName = typeof checkpointEntries.find(([key]) => key === 'model_name')?.[1] === 'string'
-    ? String(checkpointEntries.find(([key]) => key === 'model_name')?.[1])
-    : null;
-  const trainingModelName = (state.result?.model_name as string | undefined)
-    ?? modelName
-    ?? state.artifacts?.modelPath
-    ?? null;
+  const hasInference = Boolean(state.runId && samplerPath);
+  const isDryRunSampler = samplerPath?.startsWith('dry-run://') ?? false;
+  const dryRunInferenceMessage = 'Live inference is unavailable for dry-run checkpoints. Run live Tinker training to test the saved sampler.';
 
   const handleExportSnapshot = () => {
     const snapshot = {
@@ -69,6 +41,7 @@ export default function FinalResults({ state, onReset }: Props) {
       metrics: state.metrics,
       logs: state.logs,
       artifacts: state.artifacts ?? null,
+      metricRuns: state.metricRuns ?? [],
       result: state.result ?? null,
     };
     if (state.provenance) {
@@ -83,41 +56,25 @@ export default function FinalResults({ state, onReset }: Props) {
     URL.revokeObjectURL(url);
   };
 
-  const results: Array<{ key: string; label: string; value: string; tooltipKey: ResultTooltipKey }> = [
-    {
-      key: 'final-score',
-      label: finalScoreLabel,
-      value: formatPrimaryMetric(finalScoreValue, bestLabel),
-      tooltipKey: 'score',
-    },
-    {
-      key: 'latest-primary-score',
-      label: latestLabel,
-      value: formatPrimaryMetric(metricPointValue(lastMetric), latestLabel),
-      tooltipKey: 'score',
-    },
-    { key: 'budget-used', label: 'Budget Used', value: `$${state.costSpent.toFixed(2)}`, tooltipKey: 'Budget Used' },
-  ];
-  const compactPath = (value?: string | null) => {
-    if (!value) return '—';
-    if (value.length <= 72) return value;
-    return `…${value.slice(-69)}`;
-  };
-
   const handleRunInference = async () => {
-    if (!state.runId || !inferenceInput.trim()) return;
+    if (!state.runId || !inferenceInput.trim() || isDryRunSampler) return;
     setIsInferring(true);
     setInferenceError(null);
     try {
       const next = await inferRun(state.runId, {
         text: inferenceInput.trim(),
-        maxNewTokens: 12,
+        maxNewTokens: 8,
         temperature: 0,
       });
       setInferenceResult(next);
     } catch (error) {
       setInferenceError(error instanceof Error ? error.message : String(error));
     } finally {
+      try {
+        await onRefresh();
+      } catch {
+        // The inference result/error is still useful even if the log refresh fails.
+      }
       setIsInferring(false);
     }
   };
@@ -156,89 +113,12 @@ export default function FinalResults({ state, onReset }: Props) {
         </p>
       </div>
 
-      <div style={{
-        display: 'grid',
-        gridTemplateColumns: 'repeat(3, 1fr)',
-        gap: '12px',
-        marginBottom: '1.5rem',
-      }}>
-        {results.map(({ key, label, value, tooltipKey }) => {
-          const tip = RESULT_TOOLTIPS[tooltipKey];
-          return (
-            <div key={key} style={{
-              background: 'var(--bg-elevated)',
-              border: '0.5px solid var(--border)',
-              borderRadius: '6px',
-              padding: '0.75rem',
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '0.25rem' }}>
-                <p style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{label}</p>
-                {tip && <Tooltip label={tip.label} body={tip.body} />}
-              </div>
-              <p style={{ fontSize: '22px', fontWeight: 500, color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums' }}>{value}</p>
-            </div>
-          );
-        })}
-      </div>
-
-      {state.artifacts && (
-        <div style={{
-          borderTop: '0.5px solid var(--border)',
-          paddingTop: '1rem',
-          marginBottom: '1.5rem',
-          textAlign: 'left',
-        }}>
-          <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
-            Artifacts
-          </p>
-          <div style={{ display: 'grid', gap: '0.4rem' }}>
-            {state.artifacts.modelPath && (
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem', alignItems: 'center' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Model</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {compactPath(state.artifacts.modelPath)}
-                </code>
-              </div>
-            )}
-            {artifactFiles.map(file => {
-              const href = resolveApiHref(file.downloadPath);
-              return (
-                <div
-                  key={file.downloadPath ?? file.path ?? file.name}
-                  style={{ display: 'grid', gridTemplateColumns: '96px 1fr auto', gap: '0.75rem', alignItems: 'center' }}
-                >
-                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{file.label}</span>
-                  <code style={{ fontSize: '11px', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {compactPath(file.path)}
-                  </code>
-                  {href && (
-                    <a
-                      href={href}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ fontSize: '11px', color: 'var(--accent)', textDecoration: 'none' }}
-                    >
-                      Open
-                    </a>
-                  )}
-                </div>
-              );
-            })}
-            {checkpointEntries.map(([key, value]) => (
-              <div key={key} style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem', alignItems: 'center' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{key}</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {String(value)}
-                </code>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      {state.artifacts && <RunArtifactsPanel state={state} onExportSnapshot={handleExportSnapshot} />}
 
       <FinalizedDataPanel
         state={state}
-        subtitle="These are the actual finalized rows that trained the model."
+        subtitle="Finalized dataset rows. Training uses the train split; validation and test splits are retained for evaluation or inspection."
+        collapsed
       />
 
       {hasInference && (
@@ -253,85 +133,85 @@ export default function FinalResults({ state, onReset }: Props) {
           <p style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
             Live Inference
           </p>
-          <div
-            style={{
-              background: 'var(--bg-elevated)',
-              border: '0.5px solid var(--border)',
-              borderRadius: '6px',
-              padding: '0.75rem',
-              display: 'grid',
-              gap: '0.5rem',
-              marginBottom: '0.75rem',
-            }}
-          >
-            <p style={{ fontSize: '12px', color: 'var(--text-secondary)', margin: 0, lineHeight: 1.5 }}>
-              This does not call the data-curation model. It restores the final fine-tuned Tinker sampler for this run and
-              performs a real forward generation pass against that saved checkpoint.
-            </p>
-            <div style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: '0.75rem' }}>
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Base model</span>
-              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                {trainingModelName || 'Unknown'}
-              </code>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: '0.75rem' }}>
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Sampler checkpoint</span>
-              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                {samplerPath || 'Unavailable'}
-              </code>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '128px 1fr', gap: '0.75rem' }}>
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Training state</span>
-              <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                {statePath || 'Unavailable'}
-              </code>
-            </div>
-            <p style={{ fontSize: '11px', color: 'var(--text-muted)', margin: 0, lineHeight: 1.5 }}>
-              For classification runs, the backend wraps your text with a small label-only instruction so the fine-tuned
-              model answers with one exact label from the finalized dataset instead of free-form prose.
-            </p>
-          </div>
-          <textarea
-            value={inferenceInput}
-            onChange={event => setInferenceInput(event.target.value)}
-            placeholder="Paste text here to run it through the final trained model."
-            style={{
-              width: '100%',
-              minHeight: '104px',
-              background: 'var(--bg-elevated)',
-              color: 'var(--text-primary)',
-              border: '0.5px solid var(--border)',
-              borderRadius: '6px',
-              padding: '0.75rem',
-              fontFamily: 'inherit',
-              fontSize: '13px',
-              resize: 'vertical',
-              boxSizing: 'border-box',
-            }}
-          />
-          <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginTop: '0.75rem', marginBottom: '0.75rem' }}>
-            <button
-              onClick={() => void handleRunInference()}
-              disabled={isInferring || !inferenceInput.trim()}
+          {isDryRunSampler ? (
+            <div
               style={{
-                padding: '0.5rem 1rem',
-                background: isInferring ? 'var(--bg-surface)' : 'var(--accent-dim)',
-                border: '0.5px solid var(--accent)',
+                background: 'var(--bg-elevated)',
+                border: '0.5px solid var(--border)',
                 borderRadius: '6px',
-                color: 'var(--accent)',
-                fontSize: '13px',
-                cursor: isInferring ? 'progress' : 'pointer',
-                fontFamily: 'inherit',
+                padding: '0.75rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '1rem',
+                flexWrap: 'wrap',
               }}
             >
-              {isInferring ? 'Running…' : 'Test Final Model'}
-            </button>
-            {inferenceResult?.labelSpace?.length ? (
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                Labels: {inferenceResult.labelSpace.join(', ')}
-              </span>
-            ) : null}
-          </div>
+              <p style={{ fontSize: '12px', color: 'var(--warning)', margin: 0, lineHeight: 1.5 }}>
+                {dryRunInferenceMessage}
+              </p>
+              <button
+                type="button"
+                disabled
+                style={{
+                  padding: '0.45rem 0.75rem',
+                  background: 'var(--bg-surface)',
+                  border: '0.5px solid var(--border)',
+                  borderRadius: '6px',
+                  color: 'var(--text-muted)',
+                  fontSize: '12px',
+                  cursor: 'not-allowed',
+                  fontFamily: 'inherit',
+                }}
+              >
+                Unavailable
+              </button>
+            </div>
+          ) : (
+            <>
+              <textarea
+                value={inferenceInput}
+                onChange={event => setInferenceInput(event.target.value)}
+                placeholder="Paste text here to run it through the trained sampler."
+                style={{
+                  width: '100%',
+                  minHeight: '92px',
+                  background: 'var(--bg-elevated)',
+                  color: 'var(--text-primary)',
+                  border: '0.5px solid var(--border)',
+                  borderRadius: '6px',
+                  padding: '0.75rem',
+                  fontFamily: 'inherit',
+                  fontSize: '13px',
+                  resize: 'vertical',
+                  boxSizing: 'border-box',
+                }}
+              />
+              <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginTop: '0.75rem', marginBottom: '0.75rem' }}>
+                <button
+                  onClick={() => void handleRunInference()}
+                  disabled={isInferring || !inferenceInput.trim()}
+                  style={{
+                    padding: '0.5rem 1rem',
+                    background: isInferring ? 'var(--bg-surface)' : 'var(--accent-dim)',
+                    border: '0.5px solid var(--accent)',
+                    borderRadius: '6px',
+                    color: 'var(--accent)',
+                    fontSize: '13px',
+                    cursor: isInferring ? 'progress' : 'pointer',
+                    fontFamily: 'inherit',
+                  }}
+                >
+                  {isInferring ? 'Running…' : 'Run inference'}
+                </button>
+                {inferenceResult?.labelSpace?.length ? (
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
+                    Labels: {inferenceResult.labelSpace.join(', ')}
+                  </span>
+                ) : null}
+              </div>
+            </>
+          )}
           {inferenceError ? (
             <p style={{ fontSize: '12px', color: 'var(--danger)', marginBottom: '0.75rem' }}>{inferenceError}</p>
           ) : null}
@@ -352,87 +232,14 @@ export default function FinalResults({ state, onReset }: Props) {
                   {(inferenceResult.predictedLabel ?? inferenceResult.outputText) || '—'}
                 </code>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Model used</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
-                  {inferenceResult.modelName || trainingModelName || 'Unknown'}
-                </code>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Sampler</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-                  {inferenceResult.samplerPath || samplerPath || 'Unavailable'}
-                </code>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Prompt used</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
-                  {inferenceResult.promptUsed || '—'}
-                </code>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Raw output</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
-                  {inferenceResult.outputText || '—'}
-                </code>
-              </div>
             </div>
           ) : null}
         </div>
       )}
 
       <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-        <span style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-          {diaryHref ? (
-            <a
-              href={diaryHref}
-              target="_blank"
-              rel="noreferrer"
-              style={{
-                padding: '0.5rem 1rem',
-                background: 'var(--accent-dim)',
-                border: '0.5px solid var(--accent)',
-                borderRadius: '6px',
-                color: 'var(--accent)',
-                fontSize: '13px',
-                cursor: 'pointer',
-                fontFamily: 'inherit',
-                textDecoration: 'none',
-              }}
-              aria-label="Open backend research diary artifact"
-            >
-              Open Research Diary
-            </a>
-          ) : (
-            <button
-              onClick={handleExportSnapshot}
-              style={{
-                padding: '0.5rem 1rem',
-                background: 'var(--accent-dim)',
-                border: '0.5px solid var(--accent)',
-                borderRadius: '6px',
-                color: 'var(--accent)',
-                fontSize: '13px',
-                cursor: 'pointer',
-                fontFamily: 'inherit',
-              }}
-              aria-label="Export run snapshot as JSON"
-            >
-              Export Run Snapshot
-            </button>
-          )}
-          <Tooltip
-            label={diaryHref ? 'Research Diary' : 'Run Snapshot'}
-            body={
-              diaryHref
-                ? 'Opens the backend research diary artifact produced by AutoResearch for this run.'
-                : 'Exports the visible run state as JSON. This is a UI snapshot, not a backend research diary artifact.'
-            }
-            placement="top"
-          />
-        </span>
         <button
-          onClick={onReset}
+          onClick={() => confirmStartNewRun(onReset)}
           style={{
             padding: '0.5rem 1rem',
             background: 'transparent',
@@ -443,9 +250,9 @@ export default function FinalResults({ state, onReset }: Props) {
             cursor: 'pointer',
             fontFamily: 'inherit',
           }}
-          aria-label="Try another training run"
+          aria-label="Start a new training run"
         >
-          Try Another
+          Start New Run
         </button>
       </div>
     </section>
