@@ -104,6 +104,261 @@ def test_tinker_search_space_can_be_restricted_to_supported_tunables():
     assert "warmup_steps" not in SearchSpace.tunable_params("tinker_sft")
 
 
+def test_validation_cadence_is_sample_based():
+    from src.tinker_api.sft_runner import _validation_every_steps
+
+    assert _validation_every_steps(batch_size=32, validation_every_train_examples=1024) == 32
+    assert _validation_every_steps(batch_size=256, validation_every_train_examples=1024) == 4
+    assert _validation_every_steps(batch_size=300, validation_every_train_examples=1024) == 4
+
+
+def test_resolve_target_steps_uses_epoch_derived_steps_without_max_steps():
+    from src.tinker_api.sft_runner import _resolve_target_steps
+
+    assert _resolve_target_steps(
+        num_examples=7473,
+        batch_size=256,
+        num_epochs=1,
+        max_steps=None,
+    ) == 30
+    assert _resolve_target_steps(
+        num_examples=7473,
+        batch_size=239,
+        num_epochs=1,
+        max_steps=None,
+    ) == 32
+
+
+def test_resolve_target_steps_max_steps_is_hard_override():
+    from src.tinker_api.sft_runner import _resolve_target_steps
+
+    assert _resolve_target_steps(
+        num_examples=7473,
+        batch_size=256,
+        num_epochs=1,
+        max_steps=30,
+    ) == 30
+    assert _resolve_target_steps(
+        num_examples=7473,
+        batch_size=239,
+        num_epochs=1,
+        max_steps=30,
+    ) == 30
+
+
+def test_manifest_records_epoch_steps_and_max_steps_override(tmp_path, monkeypatch):
+    import src.tinker_api.sft_runner as sft_runner
+
+    monkeypatch.setenv("TINKER_BACKEND", "dry_run")
+    events = []
+    monkeypatch.setattr(
+        sft_runner,
+        "log_event",
+        lambda agent, level, message, metadata=None, **kwargs: events.append(
+            {"agent": agent, "level": level, "message": message, "metadata": metadata or {}}
+        ),
+    )
+    rows = [
+        {"input": f"question {idx}", "output": f"answer {idx}"}
+        for idx in range(7473)
+    ]
+
+    sft_runner.run_tinker_sft_experiment(
+        TrainingConfig(model_name="Qwen/Qwen3.5-9B", batch_size=239, num_epochs=1),
+        rows,
+        run_id="gsm8k-capped",
+        max_steps=30,
+        output_dir=str(tmp_path / "experiments"),
+    )
+
+    manifest = _assert_strict_json_file(tmp_path / "experiments" / "gsm8k-capped" / "manifest.json")
+
+    assert manifest["train_examples"] == 7473
+    assert manifest["batch_size"] == 239
+    assert manifest["num_epochs"] == 1
+    assert manifest["epoch_derived_steps"] == 32
+    assert manifest["max_steps_override"] == 30
+    assert manifest["target_steps"] == 30
+    assert manifest["max_steps_overrode_epoch_derived_steps"] is True
+    assert manifest["max_steps_capped_epoch_derived_steps"] is True
+    assert manifest["target_steps_source"] == "max_steps_override"
+    assert any(event["message"] == "Tinker max_steps override active" for event in events)
+    override_event = [event for event in events if event["message"] == "Tinker max_steps override active"][0]
+    assert override_event["metadata"]["epoch_derived_steps"] == 32
+    assert override_event["metadata"]["target_steps"] == 30
+
+
+def test_final_metrics_use_best_real_validation_row():
+    from src.tinker_api.sft_runner import _final_metrics
+
+    metrics = _final_metrics(
+        [
+            {"step": 1, "train_loss": 0.9, "tokens": 10},
+            {"step": 2, "train_loss": 0.8, "val_loss": 0.5, "primary_metric": 1 / 1.5, "tokens": 10},
+            {"step": 3, "train_loss": 0.7, "tokens": 10},
+            {"step": 4, "train_loss": 0.6, "val_loss": 0.25, "primary_metric": 0.8, "tokens": 10},
+        ],
+        "COMPLETED",
+    )
+
+    assert metrics["train_loss"] == pytest.approx(0.75)
+    assert metrics["val_loss"] == pytest.approx(0.25)
+    assert metrics["best_val_loss"] == pytest.approx(0.25)
+    assert metrics["primary_metric"] == pytest.approx(0.8)
+    assert metrics["best_validation_score"] == pytest.approx(0.8)
+    assert metrics["best_validation_step"] == 4
+    assert "test_loss" not in metrics
+
+
+def test_final_metrics_train_loss_is_weighted_by_loss_weight():
+    from src.tinker_api.sft_runner import _final_metrics
+
+    metrics = _final_metrics(
+        [
+            {"step": 1, "train_loss": 1.0, "loss_weight": 2, "target_tokens": 2, "tokens": 20},
+            {"step": 2, "train_loss": 3.0, "loss_weight": 10, "target_tokens": 10, "tokens": 40},
+        ],
+        "COMPLETED",
+    )
+
+    assert metrics["train_loss"] == pytest.approx((1.0 * 2 + 3.0 * 10) / 12)
+    assert metrics["train_loss"] != pytest.approx(2.0)
+    assert metrics["train_loss_weight"] == pytest.approx(12)
+    assert metrics["train_target_tokens"] == 12
+
+
+def test_run_tinker_sft_experiment_writes_sparse_real_validation_rows(
+    tmp_path,
+    monkeypatch,
+):
+    _install_fake_tinker_stack(
+        monkeypatch,
+        losses=[0.9, 0.8, 0.7],
+        forward_losses=[0.4],
+    )
+    from src.tinker_api.sft_runner import run_tinker_sft_experiment
+
+    data_path = _write_jsonl(
+        tmp_path / "train.jsonl",
+        [
+            {"input": "train one", "output": "a"},
+            {"input": "train two", "output": "b"},
+            {"input": "validation", "output": "c"},
+        ],
+    )
+    dataset_result = {
+        "dataset": {
+            "path": str(data_path),
+            "train_size": 2,
+            "val_size": 1,
+            "test_size": 0,
+        }
+    }
+
+    result = run_tinker_sft_experiment(
+        TrainingConfig(
+            model_name="Qwen/Qwen3.5-9B",
+            batch_size=1,
+            validation_every_train_examples=1024,
+            validation_max_examples=1,
+        ),
+        dataset_result,
+        run_id="sparse-validation-run",
+        max_steps=3,
+        output_dir=str(tmp_path / "experiments"),
+    )
+
+    run_dir = tmp_path / "experiments" / "sparse-validation-run"
+    rows = [
+        _strict_json(line)
+        for line in (run_dir / "metrics.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    metrics = _assert_strict_json_file(run_dir / "metrics.json")
+    manifest = _assert_strict_json_file(run_dir / "manifest.json")
+
+    assert result["status"] == "COMPLETED"
+    assert [row["step"] for row in rows] == [1, 2, 3]
+    assert all(set(("step", "train_loss", "tokens")).issubset(row) for row in rows)
+    assert all(row["loss_weight"] == pytest.approx(row["target_tokens"]) for row in rows)
+    assert all(row["loss_normalization"] == "assistant_target_token_ce" for row in rows)
+    assert all(row["loss_source"] == "tinker_scalar_cross_entropy" for row in rows)
+    assert all("val_loss" not in row and "primary_metric" not in row for row in rows[:2])
+    assert rows[2]["val_loss"] == pytest.approx(0.4)
+    assert rows[2]["primary_metric"] == pytest.approx(1 / 1.4)
+    assert rows[2]["validation_loss_weight"] == pytest.approx(rows[2]["validation_target_tokens"])
+    assert rows[2]["validation_loss_source"] == "tinker_scalar_cross_entropy"
+    assert metrics["best_validation_score"] == pytest.approx(1 / 1.4)
+    assert metrics["best_validation_step"] == 3
+    assert metrics["best_validation_loss_weight"] == pytest.approx(rows[2]["validation_loss_weight"])
+    assert metrics["best_validation_target_tokens"] == rows[2]["validation_target_tokens"]
+    assert "test_loss" not in metrics
+    assert manifest["validation"] == {
+        "max_examples": 1,
+        "every_train_examples": 1024,
+        "every_steps": 1024,
+        "available_examples": 1,
+        "split": "val",
+        "status": "enabled",
+    }
+
+
+def test_live_train_rows_use_loss_outputs_and_weighted_final_loss(
+    tmp_path,
+    monkeypatch,
+):
+    _install_fake_tinker_stack(
+        monkeypatch,
+        losses=[
+            {"loss_fn_outputs": [{"logprobs": [-1.0, -3.0]}]},
+            {"loss_fn_outputs": [{"logprobs": [-3.0, -3.0, -3.0]}]},
+        ],
+    )
+    from src.tinker_api.sft_runner import run_tinker_sft_experiment
+
+    data_path = _write_jsonl(
+        tmp_path / "train.jsonl",
+        [
+            {"input": "train one", "output": "one two"},
+            {"input": "train two", "output": "one two three"},
+        ],
+    )
+    dataset_result = {
+        "dataset": {
+            "path": str(data_path),
+            "train_size": 2,
+            "val_size": 0,
+            "test_size": 0,
+        }
+    }
+
+    result = run_tinker_sft_experiment(
+        TrainingConfig(model_name="Qwen/Qwen3.5-9B", batch_size=1),
+        dataset_result,
+        run_id="weighted-train-run",
+        max_steps=2,
+        output_dir=str(tmp_path / "experiments"),
+    )
+
+    run_dir = tmp_path / "experiments" / "weighted-train-run"
+    rows = [
+        _strict_json(line)
+        for line in (run_dir / "metrics.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    metrics = _assert_strict_json_file(run_dir / "metrics.json")
+
+    assert [row["train_loss"] for row in rows] == pytest.approx([2.0, 3.0])
+    assert [row["loss_weight"] for row in rows] == pytest.approx([2.0, 3.0])
+    assert [row["target_tokens"] for row in rows] == [2, 3]
+    assert [row["loss_source"] for row in rows] == ["loss_fn_outputs", "loss_fn_outputs"]
+    assert metrics["train_loss"] == pytest.approx((2.0 * 2 + 3.0 * 3) / 5)
+    assert metrics["train_loss"] != pytest.approx(2.5)
+    assert metrics["train_loss_weight"] == pytest.approx(5)
+    assert metrics["train_target_tokens"] == 5
+    assert result["metrics"]["train_loss"] == pytest.approx(metrics["train_loss"])
+
+
 def test_run_tinker_sft_experiment_writes_artifacts(tmp_path, monkeypatch):
     state = _install_fake_tinker_stack(monkeypatch, losses=[0.5, 0.25])
     from src.tinker_api.sft_runner import run_tinker_sft_experiment
@@ -132,8 +387,17 @@ def test_run_tinker_sft_experiment_writes_artifacts(tmp_path, monkeypatch):
     run_dir = tmp_path / "experiments" / "unit-run"
     assert result["status"] == "COMPLETED"
     assert result["model_path"] == str(run_dir)
-    assert json.loads((run_dir / "metrics.json").read_text())["val_loss"] == pytest.approx(0.375)
-    assert (run_dir / "metrics.jsonl").read_text().count("\n") == 2
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+    rows = [
+        _strict_json(line)
+        for line in (run_dir / "metrics.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert metrics["train_loss"] == pytest.approx(0.375)
+    assert "val_loss" not in metrics
+    assert "primary_metric" not in metrics
+    assert len(rows) == 2
+    assert all("val_loss" not in row and "primary_metric" not in row for row in rows)
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert manifest["checkpoints"]["state_path"].startswith("tinker://state/")
     assert manifest["checkpoints"]["sampler_path"].startswith("tinker://sampler/")
@@ -213,13 +477,155 @@ def test_run_tinker_sft_experiment_dry_run_uses_real_dataset_without_sdk(
     assert manifest["completed_steps"] == 3
     assert manifest["checkpoints"]["state_path"].startswith("dry-run://state/")
     assert manifest["heldout_eval"]["val_loss"] is not None
-    assert manifest["heldout_eval"]["test_loss"] is not None
+    assert manifest["heldout_eval"]["test_loss"] is None
+    assert manifest["validation"]["available_examples"] == 1
+    assert manifest["validation"]["every_steps"] == 512
     assert len(rows) == 3
     assert [row["step"] for row in rows] == [1, 2, 3]
+    assert all("val_loss" not in row and "primary_metric" not in row for row in rows[:2])
+    assert rows[2]["val_loss"] == pytest.approx(manifest["heldout_eval"]["val_loss"])
+    assert rows[2]["primary_metric"] == pytest.approx(metrics["best_validation_score"])
     assert all(math.isfinite(row["train_loss"]) for row in rows)
     assert all(math.isfinite(metrics[key]) for key in metrics)
     assert sample["text"] == "alpha"
     assert sample["backend"] == "dry_run"
+
+
+def test_autoresearch_dry_run_profile_varies_demo_artifacts(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINKER_BACKEND", "dry_run")
+    from src.tinker_api.sft_runner import run_tinker_sft_experiment
+
+    data_path = _write_jsonl(
+        tmp_path / "train.jsonl",
+        [
+            {"input": f"row {index}", "output": "alpha" if index % 2 else "beta"}
+            for index in range(24)
+        ],
+    )
+
+    base_config = TrainingConfig(model_name="Qwen/Qwen3.5-9B", batch_size=2)
+    baseline = run_tinker_sft_experiment(
+        base_config,
+        {
+            "dataset": {
+                "path": str(data_path),
+                "train_size": 18,
+                "val_size": 4,
+                "test_size": 2,
+            }
+        },
+        run_id="autoresearch-baseline-0-demo",
+        max_steps=30,
+        output_dir=str(tmp_path / "experiments"),
+    )
+    candidate = run_tinker_sft_experiment(
+        TrainingConfig(model_name="Qwen/Qwen3.5-9B", batch_size=5, lora_rank=16),
+        {
+            "dataset": {
+                "path": str(data_path),
+                "train_size": 18,
+                "val_size": 4,
+                "test_size": 2,
+            }
+        },
+        run_id="autoresearch-iteration-1-demo",
+        max_steps=30,
+        output_dir=str(tmp_path / "experiments"),
+        run_metadata={
+            "autoresearch_iteration": 2,
+            "decision": "PENDING",
+            "hypothesis": "Increase batch size to test smoother validation progress.",
+            "patch": "- batch_size: 4\n+ batch_size: 5",
+        },
+    )
+
+    baseline_dir = Path(baseline["model_path"])
+    candidate_dir = Path(candidate["model_path"])
+    baseline_manifest = _assert_strict_json_file(baseline_dir / "manifest.json")
+    candidate_manifest = _assert_strict_json_file(candidate_dir / "manifest.json")
+    candidate_metrics = _assert_strict_json_file(candidate_dir / "metrics.json")
+    candidate_rows = [
+        _strict_json(line)
+        for line in (candidate_dir / "metrics.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+
+    assert baseline_manifest["completed_steps"] != candidate_manifest["completed_steps"]
+    assert candidate_manifest["model_name"] != baseline_manifest["model_name"]
+    assert candidate_manifest["target_steps"] == candidate_manifest["completed_steps"]
+    assert candidate_manifest["cost_usd"] > 0
+    assert candidate_manifest["run_metadata"] == {
+        "autoresearch_iteration": 2,
+        "decision": "PENDING",
+        "hypothesis": "Increase batch size to test smoother validation progress.",
+        "patch": "- batch_size: 4\n+ batch_size: 5",
+    }
+    assert candidate_manifest["checkpoints"]["initial_checkpoint_path"].startswith("dry-run://state/")
+    assert "-best-step-" in candidate_manifest["checkpoints"]["best_checkpoint_path"]
+    assert candidate_manifest["checkpoints"]["sampler_path"] == candidate_manifest["checkpoints"]["best_sampler_path"]
+    validation_rows = [row for row in candidate_rows if "primary_metric" in row]
+    best_row = max(validation_rows, key=lambda row: row["primary_metric"])
+    assert candidate_metrics["primary_metric"] == pytest.approx(best_row["primary_metric"])
+    assert candidate_metrics["val_loss"] == pytest.approx(1 / best_row["primary_metric"] - 1)
+    assert all("primary_metric" not in row for row in candidate_rows if row["step"] < candidate_manifest["target_steps"])
+
+
+def test_autoresearch_dry_run_models_are_current_tinker_small_medium_ids():
+    from src.tinker_api.sft_runner import _DRY_RUN_AUTORESEARCH_MODELS
+
+    current_small_medium_tinker_ids = {
+        "Qwen/Qwen3.5-4B",
+        "Qwen/Qwen3-4B-Instruct-2507",
+        "Qwen/Qwen3.5-9B",
+        "Qwen/Qwen3-8B",
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "openai/gpt-oss-20b",
+        "Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+    }
+
+    assert set(_DRY_RUN_AUTORESEARCH_MODELS) == current_small_medium_tinker_ids
+
+
+def test_run_tinker_sft_experiment_loads_directory_splits(tmp_path, monkeypatch):
+    monkeypatch.setenv("TINKER_BACKEND", "dry_run")
+    from src.tinker_api.sft_runner import run_tinker_sft_experiment
+
+    dataset_dir = tmp_path / "curated"
+    dataset_dir.mkdir()
+    _write_jsonl(
+        dataset_dir / "train.jsonl",
+        [
+            {"input": "train alpha", "output": "alpha"},
+            {"input": "train beta", "output": "beta"},
+        ],
+    )
+    _write_jsonl(dataset_dir / "val.jsonl", [{"input": "val gamma", "output": "gamma"}])
+    _write_jsonl(dataset_dir / "test.jsonl", [{"input": "test delta", "output": "delta"}])
+    dataset_result = {
+        "dataset": {
+            "path": str(dataset_dir),
+            "train_size": 2,
+            "val_size": 1,
+            "test_size": 1,
+        }
+    }
+
+    result = run_tinker_sft_experiment(
+        TrainingConfig(model_name="Qwen/Qwen3.5-9B", batch_size=1),
+        dataset_result,
+        run_id="directory-splits",
+        max_steps=2,
+        output_dir=str(tmp_path / "experiments"),
+    )
+
+    run_dir = tmp_path / "experiments" / "directory-splits"
+    manifest = _assert_strict_json_file(run_dir / "manifest.json")
+    assert result["status"] == "COMPLETED"
+    assert manifest["split_examples"] == {"train": 2, "val": 1, "test": 1}
+    assert manifest["training_examples"] == 2
+    assert manifest["heldout_eval"]["val_loss"] is not None
+    assert manifest["heldout_eval"]["test_loss"] is None
 
 
 def test_run_tinker_sft_experiment_no_spend_uses_dry_run_without_sdk(
@@ -421,14 +827,11 @@ def test_run_tinker_sft_experiment_writes_strict_json_for_nonfinite_training_los
     assert manifest["status"] == "FAILED"
     assert rows[0]["nonfinite_loss"] is True
     assert rows[0]["train_loss"] == 1_000_000_000.0
-    assert all(
-        math.isfinite(metrics[key])
-        for key in ("train_loss", "val_loss", "test_loss", "primary_metric")
-    )
-    assert all(
-        math.isfinite(result["metrics"][key])
-        for key in ("train_loss", "val_loss", "test_loss", "primary_metric")
-    )
+    assert math.isfinite(metrics["train_loss"])
+    assert "val_loss" not in metrics
+    assert "test_loss" not in metrics
+    assert "primary_metric" not in metrics
+    assert math.isfinite(result["metrics"]["train_loss"])
 
 
 def test_run_tinker_sft_experiment_writes_strict_json_for_nonfinite_holdout_loss(
@@ -474,14 +877,14 @@ def test_run_tinker_sft_experiment_writes_strict_json_for_nonfinite_holdout_loss
 
     assert result["status"] == "COMPLETED"
     assert metrics["val_loss"] == 1_000_000_000.0
-    assert metrics["test_loss"] == 1_000_000_000.0
+    assert "test_loss" not in metrics
     assert manifest["heldout_eval"] == {
         "val_loss": 1_000_000_000.0,
-        "test_loss": 1_000_000_000.0,
+        "test_loss": None,
     }
     assert all(
         math.isfinite(result["metrics"][key])
-        for key in ("train_loss", "val_loss", "test_loss", "primary_metric")
+        for key in ("train_loss", "val_loss", "primary_metric")
     )
 
 
@@ -556,7 +959,7 @@ def test_run_tinker_sft_experiment_reads_tinker_loss_sum_metric(
     run_dir = tmp_path / "experiments" / "loss-sum-run"
     metrics = json.loads((run_dir / "metrics.json").read_text())
     assert result["metrics"]["train_loss"] == pytest.approx(2.875)
-    assert metrics["primary_metric"] == pytest.approx(1.0 / 3.875)
+    assert "primary_metric" not in metrics
 
 
 def test_run_tinker_sft_experiment_scores_dataset_result_holdouts(
@@ -602,12 +1005,14 @@ def test_run_tinker_sft_experiment_scores_dataset_result_holdouts(
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert result["metrics"]["train_loss"] == pytest.approx(0.375)
     assert metrics["val_loss"] == pytest.approx(0.8)
-    assert metrics["test_loss"] == pytest.approx(1.2)
     assert metrics["primary_metric"] == pytest.approx(1 / 1.8)
+    assert metrics["best_validation_score"] == pytest.approx(1 / 1.8)
+    assert metrics["best_validation_step"] == 2
+    assert "test_loss" not in metrics
     assert manifest["split_examples"] == {"train": 2, "val": 1, "test": 1}
-    assert manifest["heldout_eval"] == {"val_loss": 0.8, "test_loss": 1.2}
+    assert manifest["heldout_eval"] == {"val_loss": 0.8, "test_loss": None}
     assert state.training_client.forward_backward_calls == 2
-    assert state.training_client.forward_calls == 2
+    assert state.training_client.forward_calls == 1
     trained_prompts = [
         batch[0].conversation[0]["content"]
         for batch in state.training_client.batches
@@ -617,7 +1022,7 @@ def test_run_tinker_sft_experiment_scores_dataset_result_holdouts(
         batch[0].conversation[0]["content"]
         for batch in state.training_client.forward_batches
     ]
-    assert heldout_prompts == ["validation", "test"]
+    assert heldout_prompts == ["validation"]
 
 
 def test_run_tinker_sft_experiment_batches_holdout_forward_passes(
@@ -635,9 +1040,9 @@ def test_run_tinker_sft_experiment_batches_holdout_forward_passes(
         tmp_path / "train.jsonl",
         [
             {"input": "train", "output": "a"},
-            {"input": "validation one", "output": "b"},
-            {"input": "validation two", "output": "c"},
-            {"input": "validation three", "output": "d"},
+            {"input": "validation one", "output": "two token"},
+            {"input": "validation two", "output": "three token target"},
+            {"input": "validation three", "output": "single"},
         ],
     )
     dataset_result = {
@@ -659,9 +1064,95 @@ def test_run_tinker_sft_experiment_batches_holdout_forward_passes(
     )
 
     metrics = result["metrics"]
-    assert metrics["val_loss"] == pytest.approx((1.0 * 2 + 3.0 * 1) / 3)
+    assert metrics["val_loss"] == pytest.approx((1.0 * 5 + 3.0 * 1) / 6)
+    assert metrics["best_validation_loss_weight"] == pytest.approx(6)
+    assert metrics["best_validation_target_tokens"] == 6
     assert state.training_client.forward_calls == 2
     assert [len(batch) for batch in state.training_client.forward_batches] == [2, 1]
+
+
+def test_run_tinker_sft_experiment_persists_category_cost_ledger(
+    tmp_path,
+    monkeypatch,
+):
+    state = _install_fake_tinker_stack(
+        monkeypatch,
+        losses=[0.5, 0.25],
+        forward_losses=[0.8],
+    )
+    from src.tinker_api import tinker_api
+    from src.tinker_api.sft_runner import run_tinker_sft_experiment
+
+    data_path = _write_jsonl(
+        tmp_path / "train.jsonl",
+        [
+            {"input": "train one", "output": "answer one"},
+            {"input": "train two", "output": "answer two"},
+            {"input": "validation", "output": "heldout answer"},
+        ],
+    )
+    dataset_result = {
+        "dataset": {
+            "path": str(data_path),
+            "train_size": 2,
+            "val_size": 1,
+            "test_size": 0,
+        }
+    }
+
+    result = run_tinker_sft_experiment(
+        TrainingConfig(
+            model_name="Qwen/Qwen3.5-9B",
+            batch_size=1,
+            validation_max_examples=1,
+            validation_every_train_examples=1024,
+        ),
+        dataset_result,
+        run_id="priced-live-run",
+        max_steps=2,
+        output_dir=str(tmp_path / "experiments"),
+    )
+
+    run_dir = tmp_path / "experiments" / "priced-live-run"
+    manifest = _assert_strict_json_file(run_dir / "manifest.json")
+    ledger = _assert_strict_json_file(run_dir / "cost_ledger.json")
+
+    train_tokens = sum(
+        datum.model_input.length
+        for batch in state.training_client.batches
+        for datum in batch
+    )
+    validation_tokens = sum(
+        datum.model_input.length
+        for batch in state.training_client.forward_batches
+        for datum in batch
+    )
+    sample_prompt_tokens = 2
+    sample_generated_tokens = 3
+    expected_total = (
+        train_tokens / 1_000_000 * 1.33
+        + validation_tokens / 1_000_000 * 0.44
+        + sample_prompt_tokens / 1_000_000 * 0.44
+        + sample_generated_tokens / 1_000_000 * 1.33
+    )
+
+    assert ledger["model_id"] == "Qwen/Qwen3.5-9B"
+    assert ledger["token_counts_by_category"] == {
+        tinker_api.TRAIN_FORWARD_BACKWARD: train_tokens,
+        tinker_api.VALIDATION_FORWARD: validation_tokens,
+        tinker_api.SAMPLING_PROMPT: sample_prompt_tokens,
+        tinker_api.SAMPLING_GENERATED: sample_generated_tokens,
+    }
+    assert ledger["price_per_million_by_category"] == {
+        tinker_api.TRAIN_FORWARD_BACKWARD: 1.33,
+        tinker_api.VALIDATION_FORWARD: 0.44,
+        tinker_api.SAMPLING_PROMPT: 0.44,
+        tinker_api.SAMPLING_GENERATED: 1.33,
+    }
+    assert ledger["total_live_token_ledger_cost_usd"] == pytest.approx(round(expected_total, 6))
+    assert manifest["cost_ledger"]["token_counts_by_category"] == ledger["token_counts_by_category"]
+    assert manifest["live_token_ledger_cost_usd"] == pytest.approx(round(expected_total, 6))
+    assert result["cost_usd"] == pytest.approx(round(expected_total, 6))
 
 
 def test_extract_forward_loss_uses_weighted_logprobs():
@@ -786,7 +1277,7 @@ def test_autoresearch_run_node_calls_tinker_runner(monkeypatch, tmp_path):
     result = ar.run_node(state)
 
     assert result["last_result"]["job_id"] == "fake-run"
-    assert captured["max_steps"] == 5
+    assert captured["max_steps"] is None
     assert captured["run_id"].startswith("autoresearch-iteration-")
     assert captured["dataset"]["dataset"]["path"] == str(data_path)
     assert captured["config"].model_name == "Qwen/Qwen3.5-9B"
@@ -828,6 +1319,64 @@ def test_autoresearch_run_node_uses_pending_proposal_patch(monkeypatch, tmp_path
 
     assert captured["config"].learning_rate == pytest.approx(2e-4)
     assert captured["config"].batch_size == 4
+
+
+def test_autoresearch_uncapped_batch_size_candidate_recomputes_target_steps(
+    monkeypatch,
+    tmp_path,
+):
+    import src.autoresearch.autoresearch as ar
+    from src.tinker_api.sft_runner import _resolve_target_steps
+
+    data_path = _write_jsonl(tmp_path / "train.jsonl", [{"input": "x", "output": "y"}])
+    captured = {}
+
+    def fake_runner(config, dataset, *, max_steps=None, **kwargs):
+        captured["max_steps"] = max_steps
+        captured["batch_size"] = config.batch_size
+        captured["target_steps"] = _resolve_target_steps(
+            num_examples=dataset["dataset"]["train_size"],
+            batch_size=config.batch_size,
+            num_epochs=config.num_epochs,
+            max_steps=max_steps,
+        )
+        run_dir = tmp_path / "run-batch"
+        run_dir.mkdir()
+        (run_dir / "metrics.json").write_text(
+            json.dumps({"train_loss": 0.5, "val_loss": 0.5, "test_loss": 0.5})
+        )
+        return {
+            "job_id": "fake-run",
+            "status": "COMPLETED",
+            "metrics": {
+                "train_loss": 0.5,
+                "val_loss": 0.5,
+                "test_loss": 0.5,
+                "primary_metric": 2 / 3,
+            },
+            "model_path": str(run_dir),
+            "cost_usd": 0.01,
+            "logs_path": str(run_dir / "metrics.jsonl"),
+        }
+
+    monkeypatch.setattr(ar, "run_tinker_sft_experiment", fake_runner)
+    state = _autoresearch_state(str(data_path))
+    state["plan"]["dataset"] = {
+        "path": str(data_path),
+        "format": "jsonl",
+        "train_size": 7473,
+        "val_size": 0,
+        "test_size": 0,
+    }
+    state["current_config"] = {"learning_rate": 1e-4, "batch_size": 256, "num_epochs": 1}
+    state["config"]["training_procedure"]["hyperparameters"] = dict(state["current_config"])
+    state["current_patch"] = json.dumps({"batch_size": 512})
+
+    ar.run_node(state)
+
+    assert captured["max_steps"] is None
+    assert captured["batch_size"] == 512
+    assert captured["target_steps"] == 15
 
 
 def test_autoresearch_run_node_rejects_invalid_pending_patch(monkeypatch, tmp_path):
@@ -1131,6 +1680,13 @@ def test_autoresearch_graph_uses_dry_run_tinker_backend_without_sdk(
 
     monkeypatch.setattr(ar, "propose_hypothesis", fake_propose_hypothesis)
     plan = _autoresearch_state(str(data_path))["plan"]
+    plan["dataset"] = {
+        "path": str(data_path),
+        "format": "jsonl",
+        "train_size": 1,
+        "val_size": 1,
+        "test_size": 0,
+    }
     config = _autoresearch_state(str(data_path))["config"]
     config["compute_budget"] = 10.0
     config["training_procedure"]["hyperparameters"] = {
@@ -1260,6 +1816,11 @@ class _FakeDatum:
     def __init__(self, length: int, conversation=None):
         self.model_input = _FakeModelInput(length)
         self.conversation = conversation
+        target_tokens = _fake_target_tokens(conversation)
+        self.loss_fn_inputs = {
+            "weights": [1.0 for _ in target_tokens],
+            "target_tokens": target_tokens,
+        }
 
 
 class _FakeRenderer:
@@ -1292,6 +1853,8 @@ class _FakeTrainingClient:
         self.forward_backward_calls += 1
         self.batches.append(batch)
         loss = self.losses[min(self.forward_backward_calls - 1, len(self.losses) - 1)]
+        if isinstance(loss, dict) and "loss_fn_outputs" in loss:
+            return _FakeFuture(types.SimpleNamespace(**loss))
         if isinstance(loss, dict):
             return _FakeFuture(types.SimpleNamespace(metrics=loss))
         return _FakeFuture(types.SimpleNamespace(loss=loss))
@@ -1300,6 +1863,8 @@ class _FakeTrainingClient:
         self.forward_calls += 1
         self.forward_batches.append(batch)
         loss = self.forward_losses[min(self.forward_calls - 1, len(self.forward_losses) - 1)]
+        if isinstance(loss, dict) and "loss_fn_outputs" in loss:
+            return _FakeFuture(types.SimpleNamespace(**loss))
         if isinstance(loss, dict):
             return _FakeFuture(types.SimpleNamespace(metrics=loss))
         return _FakeFuture(types.SimpleNamespace(loss=loss))
@@ -1373,12 +1938,13 @@ def _install_fake_tinker_stack(monkeypatch, losses, forward_losses=None):
     supervised_data = types.ModuleType("tinker_cookbook.supervised.data")
     conversions = []
 
-    def conversation_to_datum(conversation, renderer, max_length, train_on_what):
+    def conversation_to_datum(conversation, renderer, max_length, train_on_what, reduction=None):
         conversions.append(
             {
                 "conversation": conversation,
                 "max_length": max_length,
                 "train_on_what": train_on_what,
+                "reduction": reduction,
             }
         )
         return _FakeDatum(length=len(json.dumps(conversation)), conversation=conversation)
@@ -1416,3 +1982,13 @@ def _install_fake_tinker_stack(monkeypatch, losses, forward_losses=None):
         service_client=service_client,
         conversions=conversions,
     )
+
+
+def _fake_target_tokens(conversation):
+    tokens = []
+    if conversation:
+        for message in conversation:
+            if message["role"] == "assistant":
+                count = max(1, len(str(message["content"]).split()))
+                tokens.extend(range(len(tokens), len(tokens) + count))
+    return tokens or [0]

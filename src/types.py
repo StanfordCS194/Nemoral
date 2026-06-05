@@ -172,9 +172,17 @@ class EvalSuite(TypedDict):
 
 class TrainingMetrics(TypedDict):
     train_loss: float
-    val_loss: float
-    test_loss: float
-    primary_metric: float
+    train_loss_weight: NotRequired[float]
+    train_target_tokens: NotRequired[int]
+    val_loss: NotRequired[float]
+    test_loss: NotRequired[float]
+    primary_metric: NotRequired[float]
+    best_validation_score: NotRequired[float]
+    best_validation_step: NotRequired[int]
+    best_val_loss: NotRequired[float]
+    best_validation_loss_weight: NotRequired[float]
+    best_validation_target_tokens: NotRequired[int]
+    best_validation_examples: NotRequired[int]
 
 
 class ExperimentResult(TypedDict):
@@ -191,6 +199,7 @@ class Hypothesis(TypedDict):
     patch: str
     expected_effect: str
     search_strategy: str  # 'random' | 'local' | 'playbook'
+    proposal_context: NotRequired[dict[str, Any]]
 
 
 class IterationRecord(TypedDict):
@@ -201,6 +210,7 @@ class IterationRecord(TypedDict):
     metrics: TrainingMetrics
     decision: str   # 'KEPT' | 'REVERTED'
     notes: str
+    proposal_context: NotRequired[dict[str, Any]]
 
 
 ResearchDiary = list[IterationRecord]
@@ -317,6 +327,7 @@ class AutoResearchState(TypedDict):
     last_result: ExperimentResult | None
     last_score: EvalScore | None
     last_delta: ScoreDelta | None
+    proposal_context: dict[str, Any] | None
     iteration: int
     no_improve_streak: int
     should_stop: bool

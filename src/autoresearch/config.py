@@ -30,13 +30,26 @@ BOUNDS: dict[str, dict[str, Any]] = {
     "batch_size":     {"min": 4,     "max": 8192,   "scale": "linear", "type": int},
     "weight_decay":   {"min": 0.0,   "max": 0.1,    "scale": "linear"},
     "num_epochs":     {"min": 1,     "max": 100,    "scale": "linear", "type": int},
-    "max_seq_length": {"min": 128,   "max": 4096,   "scale": "log",    "type": int},
+    "max_seq_length": {"min": 128,   "max": 32768,  "scale": "log",    "type": int},
     "lora_rank":      {"candidates": [4, 8, 16, 32, 64, 128],           "type": int},
     "lora_alpha":     {"candidates": [8, 16, 32, 64, 128, 256],         "type": int},
     "optimizer":      {"candidates": ["adamw", "adam", "sgd", "lion"]},
     "warmup_steps":   {"min": 0,     "max": 2000,   "scale": "linear", "type": int},
     "dropout":        {"min": 0.0,   "max": 0.5,    "scale": "linear"},
 }
+
+
+# ─── DEFAULT SFT RECIPE ───────────────────────────────────────────────────────
+# Tinker Cookbook chat SFT defaults from recipes/chat_sl/train.py.
+
+DEFAULT_SFT_LEARNING_RATE = 1e-4
+DEFAULT_SFT_BATCH_SIZE = 256
+DEFAULT_SFT_NUM_EPOCHS = 1
+DEFAULT_SFT_MAX_SEQ_LENGTH = 16384
+DEFAULT_SFT_LORA_RANK = 32
+DEFAULT_SFT_LORA_ALPHA = 64
+DEFAULT_VALIDATION_MAX_EXAMPLES = 256
+DEFAULT_VALIDATION_EVERY_TRAIN_EXAMPLES = 1024
 
 
 # ─── TRAINING CONFIG ──────────────────────────────────────────────────────────
@@ -51,13 +64,15 @@ class TrainingConfig:
     returns a new instance.
     """
     model_name: str
-    learning_rate: float = 3e-4
-    batch_size: int = 16
+    learning_rate: float = DEFAULT_SFT_LEARNING_RATE
+    batch_size: int = DEFAULT_SFT_BATCH_SIZE
     weight_decay: float = 0.01
-    num_epochs: int = 3
-    max_seq_length: int = 512
-    lora_rank: Optional[int] = 16
-    lora_alpha: Optional[int] = 32
+    num_epochs: int = DEFAULT_SFT_NUM_EPOCHS
+    max_seq_length: int = DEFAULT_SFT_MAX_SEQ_LENGTH
+    lora_rank: Optional[int] = DEFAULT_SFT_LORA_RANK
+    lora_alpha: Optional[int] = DEFAULT_SFT_LORA_ALPHA
+    validation_max_examples: int = DEFAULT_VALIDATION_MAX_EXAMPLES
+    validation_every_train_examples: int = DEFAULT_VALIDATION_EVERY_TRAIN_EXAMPLES
     optimizer: str = "adamw"
     warmup_steps: int = 100
     dropout: float = 0.1
