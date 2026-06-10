@@ -3,6 +3,7 @@ import Tooltip from './Tooltip';
 
 interface Props {
   stages: PipelineStage[];
+  stageProgress?: number;
   costSpent: number;
   budget: number;
 }
@@ -55,9 +56,12 @@ function StageIcon({ status }: { status: PipelineStage['status'] }) {
   );
 }
 
-export default function PipelineProgress({ stages, costSpent, budget }: Props) {
+export default function PipelineProgress({ stages, stageProgress = 0, costSpent, budget }: Props) {
   const pct = budget > 0 ? Math.min((costSpent / budget) * 100, 100) : 0;
   const barColor = pct >= 70 ? 'var(--danger)' : pct >= 50 ? 'var(--warning)' : 'var(--accent)';
+  const pipelinePct = Math.max(0, Math.min(stageProgress * 100, 100));
+  const connectorCount = Math.max(stages.length - 1, 1);
+  const connectorProgress = Math.max(0, Math.min(stageProgress * connectorCount, connectorCount));
   const stageColor = (status: PipelineStage['status']) => {
     if (status === 'in-progress') return 'var(--accent)';
     if (status === 'failed') return 'var(--danger)';
@@ -113,15 +117,30 @@ export default function PipelineProgress({ stages, costSpent, budget }: Props) {
               <div
                 style={{
                   flex: 1,
-                  height: '0.5px',
-                  background: stage.status === 'complete' ? 'var(--success)' : 'var(--border)',
+                  height: '2px',
+                  background: 'var(--border)',
+                  borderRadius: 999,
                   marginBottom: '16px',
-                  transition: 'background 0.3s',
+                  marginInline: '0.25rem',
+                  overflow: 'hidden',
                 }}
-              />
+              >
+                <div
+                  style={{
+                    width: `${Math.max(0, Math.min(connectorProgress - i, 1)) * 100}%`,
+                    height: '100%',
+                    background: 'var(--accent)',
+                    borderRadius: 999,
+                    transition: 'width 0.6s ease',
+                  }}
+                />
+              </div>
             )}
           </div>
         ))}
+      </div>
+      <div style={{ marginTop: '0.125rem', fontSize: '11px', color: 'var(--text-muted)', textAlign: 'right' }}>
+        {pipelinePct.toFixed(0)}% complete
       </div>
 
       {/* Budget bar */}
