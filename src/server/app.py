@@ -244,6 +244,12 @@ def _request_cancel(record: _RunRecord) -> None:
         _append_log(record, "Manager", "Cancellation requested", "warning")
 
 
+def _transition_stage(record: _RunRecord, stage: int, message: str | None = None) -> None:
+    _mark_stage(record, stage)
+    if message:
+        _append_log(record, "Manager", message)
+
+
 def _copy_request_with_data_path(request: RunRequest, data_path: str | None) -> RunRequest:
     if hasattr(request, "model_copy"):
         return request.model_copy(update={"data_path": data_path})
@@ -473,6 +479,251 @@ def _merge_logs(record: _RunRecord, file_logs: list[LogEntryView]) -> None:
     record.logs = merged[:100]
 
 
+def _artifact_log_entry(
+    *,
+    when: datetime | None,
+    component: str,
+    message: str,
+    kind: str = "default",
+) -> LogEntryView:
+    return LogEntryView(
+        time=(when or datetime.now()).strftime("%H:%M:%S"),
+        component=component,
+        message=message,
+        type=kind,
+    )
+
+
+def _timestamp_from_path(path: Path | None) -> datetime | None:
+    if path is None or not path.exists():
+        return None
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _latest_data_generator_handoff(record: _RunRecord) -> tuple[dict[str, Any] | None, Path | None]:
+    handoff_path = _data_generator_artifact_paths(record).get("data_handoff")
+    if handoff_path is None:
+        return None, None
+    return _read_json_if_exists(handoff_path), handoff_path
+
+
+def _artifact_summary_logs(record: _RunRecord) -> list[LogEntryView]:
+    entries: list[LogEntryView] = []
+
+    handoff, handoff_path = _latest_data_generator_handoff(record)
+    data_manifest, data_manifest_path = _latest_data_generator_manifest(record)
+    if isinstance(handoff, dict):
+        curation_payload = handoff.get("curation_payload")
+        if isinstance(curation_payload, dict):
+            format_meta = curation_payload.get("format_meta")
+            format_meta = format_meta if isinstance(format_meta, dict) else {}
+            num_search_results = format_meta.get("num_search_results")
+            num_pages_crawled = format_meta.get("num_pages_crawled")
+            mode_used = handoff.get("mode_used")
+            search_backend = (
+                format_meta.get("search_backend")
+                or format_meta.get("web_plan", {}).get("search_backend")
+                if isinstance(format_meta.get("web_plan"), dict)
+                else format_meta.get("search_backend")
+            )
+            if num_search_results is not None or num_pages_crawled is not None:
+                backend_text = f" via {search_backend}" if search_backend else ""
+                entries.append(
+                    _artifact_log_entry(
+                        when=_timestamp_from_path(handoff_path) or _timestamp_from_path(data_manifest_path),
+                        component="DataGen",
+                        message=(
+                            f"Mode {mode_used or 'unknown'} source discovery found "
+                            f"{num_search_results or 0} search results and extracted "
+                            f"{num_pages_crawled or 0} usable source pages{backend_text}."
+                        ),
+                        kind="success",
+                    )
+                )
+
+            record_count = curation_payload.get("record_count")
+            if record_count is None:
+                records = curation_payload.get("records")
+                record_count = len(records) if isinstance(records, list) else None
+            if record_count is not None:
+                entries.append(
+                    _artifact_log_entry(
+                        when=_timestamp_from_path(handoff_path),
+                        component="DataGen",
+                        message=(
+                            f"Prepared {record_count} candidate source-grounded rows for curation."
+                        ),
+                        kind="success",
+                    )
+                )
+
+    curation_manifest, curation_manifest_path = _latest_data_curation_manifest(record)
+    if isinstance(curation_manifest, dict):
+        dataset = curation_manifest.get("dataset")
+        dataset = dataset if isinstance(dataset, dict) else {}
+        schema = curation_manifest.get("schema")
+        schema = schema if isinstance(schema, dict) else {}
+        validation_report = curation_manifest.get("validation_report")
+        validation_report = validation_report if isinstance(validation_report, dict) else {}
+        train_size = dataset.get("train_size", 0)
+        val_size = dataset.get("val_size", 0)
+        test_size = dataset.get("test_size", 0)
+        total_rows = sum(
+            int(value or 0)
+            for value in (train_size, val_size, test_size)
+        )
+        label_space = schema.get("label_space") if isinstance(schema.get("label_space"), list) else []
+        label_text = f" Labels: {', '.join(str(label) for label in label_space[:6])}." if label_space else ""
+        entries.append(
+            _artifact_log_entry(
+                when=_timestamp_from_path(curation_manifest_path),
+                component="DataCuration",
+                message=(
+                    f"Finalized {total_rows} training rows "
+                    f"({train_size} train / {val_size} val / {test_size} test)."
+                    f"{label_text}"
+                ),
+                kind="success" if validation_report.get("passed") else "warning",
+            )
+        )
+        issues = validation_report.get("issues")
+        if isinstance(issues, list) and issues:
+            entries.append(
+                _artifact_log_entry(
+                    when=_timestamp_from_path(curation_manifest_path),
+                    component="DataCuration",
+                    message=f"Curation note: {issues[0]}",
+                    kind="warning",
+                )
+            )
+        entries.append(
+            _artifact_log_entry(
+                when=_timestamp_from_path(curation_manifest_path),
+                component="DataCuration",
+                message="Finalized dataset artifacts are ready to inspect in the UI and artifact links.",
+                kind="success",
+            )
+        )
+
+    tinker_manifest, tinker_manifest_path = _latest_tinker_manifest(record)
+    if isinstance(tinker_manifest, dict):
+        model_name = str(tinker_manifest.get("model_name") or "").strip()
+        if model_name:
+            entries.append(
+                _artifact_log_entry(
+                    when=_timestamp_from_path(tinker_manifest_path),
+                    component="Training",
+                    message=f"Training used base model {model_name}.",
+                    kind="default",
+                )
+            )
+        checkpoints = tinker_manifest.get("checkpoints")
+        if isinstance(checkpoints, dict):
+            sampler_path = str(checkpoints.get("sampler_path") or "").strip()
+            if sampler_path:
+                entries.append(
+                    _artifact_log_entry(
+                        when=_timestamp_from_path(tinker_manifest_path),
+                        component="Training",
+                        message="Final fine-tuned sampler checkpoint is ready for live inference.",
+                        kind="success",
+                    )
+                )
+
+    return entries
+
+
+def _current_stage_index(record: _RunRecord) -> int:
+    active_stage = next((item.id for item in record.stages if item.status == "in-progress"), None)
+    if active_stage is not None:
+        return active_stage
+    completed = [item.id for item in record.stages if item.status == "complete"]
+    if completed:
+        return max(completed)
+    return max(record.stage, 0)
+
+
+def _stage_fraction(record: _RunRecord, stage: int) -> float:
+    if stage <= 0:
+        return 0.9 if record.status != "idle" else 0.0
+
+    handoff, _ = _latest_data_generator_handoff(record)
+    curation_manifest, _ = _latest_data_curation_manifest(record)
+    latest_experiment = _latest_experiment_dir(record)
+    metrics_count = len(record.metrics)
+    iterations_count = len(record.iterations)
+    log_messages = [entry.message for entry in record.logs]
+
+    if stage == 1:
+        fraction = 0.15
+        if isinstance(handoff, dict):
+            fraction = 0.45
+            curation_payload = handoff.get("curation_payload")
+            if isinstance(curation_payload, dict):
+                format_meta = curation_payload.get("format_meta")
+                format_meta = format_meta if isinstance(format_meta, dict) else {}
+                results = float(format_meta.get("num_search_results") or 0)
+                pages = float(format_meta.get("num_pages_crawled") or 0)
+                max_pages = float(
+                    (format_meta.get("web_plan") or {}).get("max_pages")
+                    if isinstance(format_meta.get("web_plan"), dict)
+                    else 0
+                ) or 1.0
+                fraction = max(fraction, min(0.75, 0.45 + (pages / max_pages) * 0.3))
+                if results:
+                    fraction = max(fraction, 0.55)
+        if isinstance(curation_manifest, dict):
+            fraction = 1.0
+        return min(1.0, fraction)
+
+    if stage == 2:
+        fraction = 0.2 if any("Running Decision Engine" in message for message in log_messages) else 0.0
+        if (record.output_dir / "configs" / "current.json").exists():
+            fraction = max(fraction, 0.7)
+        if (record.output_dir / "scripts" / "train.py").exists():
+            fraction = max(fraction, 0.9)
+        return min(1.0, fraction)
+
+    if stage == 3:
+        fraction = 0.15
+        if latest_experiment is not None:
+            fraction = 0.3
+        if metrics_count:
+            fraction = max(fraction, min(0.95, 0.3 + metrics_count * 0.08))
+        if any("Launching AutoResearch loop" in message for message in log_messages):
+            fraction = max(fraction, 0.85)
+        return min(1.0, fraction)
+
+    if stage == 4:
+        fraction = 0.1
+        if iterations_count:
+            fraction = max(fraction, min(0.92, 0.15 + iterations_count * 0.16))
+        if metrics_count:
+            fraction = max(fraction, min(0.95, 0.2 + metrics_count * 0.05))
+        return min(1.0, fraction)
+
+    if stage >= 5:
+        return 1.0 if record.status == "complete" else 0.7
+
+    return 0.0
+
+
+def _stage_progress(record: _RunRecord) -> float:
+    if record.status == "complete":
+        return 1.0
+    if record.status in {"failed", "cancelled"}:
+        stage = _current_stage_index(record)
+        return min(0.99, (stage + _stage_fraction(record, stage)) / max(len(STAGE_LABELS), 1))
+
+    total_stages = max(len(STAGE_LABELS), 1)
+    stage = max(0, min(_current_stage_index(record), total_stages - 1))
+    fraction = _stage_fraction(record, stage)
+    return max(0.0, min(0.99, (stage + fraction) / total_stages))
+
+
 def _cost_from_diary(path: Path) -> float:
     return sum(float(row.get("cost_usd") or 0.0) for row in _jsonl_rows(path))
 
@@ -558,6 +809,14 @@ def _refresh_stage_from_files(record: _RunRecord, latest_experiment: Path | None
         return
 
     stage = record.stage
+    log_messages = [entry.message for entry in record.logs]
+    if any("Running data discovery" in message for message in log_messages):
+        stage = max(stage, 1)
+    if any("Running Decision Engine" in message for message in log_messages):
+        stage = max(stage, 2)
+    data_curation_manifest, _ = _latest_data_curation_manifest(record)
+    if isinstance(data_curation_manifest, dict):
+        stage = max(stage, 1)
     if (record.output_dir / "datasets" / "train_data.jsonl").exists():
         stage = max(stage, 2)
     if (
@@ -565,11 +824,15 @@ def _refresh_stage_from_files(record: _RunRecord, latest_experiment: Path | None
         or (record.output_dir / "configs" / "current.json").exists()
     ):
         stage = max(stage, 3)
+    if any("Launching AutoResearch loop" in message for message in log_messages):
+        stage = max(stage, 3)
     if latest_experiment and (
         (latest_experiment / "metrics.jsonl").exists()
         or (latest_experiment / "metrics.json").exists()
     ):
         stage = max(stage, 4)
+    if any("Training pipeline complete" in message for message in log_messages):
+        stage = max(stage, 5)
 
     if stage > record.stage:
         _mark_stage(record, stage)
@@ -577,6 +840,7 @@ def _refresh_stage_from_files(record: _RunRecord, latest_experiment: Path | None
 
 def _refresh_record_from_files(record: _RunRecord) -> None:
     _merge_logs(record, _logs_from_observability(record))
+    _merge_logs(record, _artifact_summary_logs(record))
 
     diary_path = record.output_dir / "logs" / "research_diary.jsonl"
     if diary_path.exists():
@@ -1046,6 +1310,7 @@ def _store_manager_result(record: _RunRecord, result: dict[str, Any]) -> None:
         record.metrics = [metric] if metric else []
     record.iterations = _iterations_from_diary(result.get("research_diary_path"))
     record.artifacts = _artifacts_from_result(record, result)
+    _mark_stage(record, 5, status="in-progress")
     _complete_all_stages(record)
     if budget_skip_reason:
         record.status = "cancelled"
@@ -1164,6 +1429,12 @@ def _run_manager(record: _RunRecord) -> None:
             record.active_tinker_jobs,
         ):
             raise_if_cancelled()
+            with _LOCK:
+                _transition_stage(
+                    record,
+                    1,
+                    "Running data discovery: collecting sources and finalizing the dataset.",
+                )
             result = invoke_manager_graph(
                 record.request.prompt,
                 record.request.budget,
@@ -1195,6 +1466,7 @@ def _to_state(record: _RunRecord) -> RunState:
         run_id=record.run_id,
         status=record.status,
         stage=record.stage,
+        stageProgress=_stage_progress(record),
         prompt=record.request.prompt,
         budget=record.request.budget,
         taskType=record.request.task_type,

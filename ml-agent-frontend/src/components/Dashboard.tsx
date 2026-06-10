@@ -428,7 +428,12 @@ export default function Dashboard({ state, onReset, onCancel }: Props) {
         <ProvenanceBadges state={state} />
 
         {/* Pipeline + budget */}
-        <PipelineProgress stages={state.stages} costSpent={state.costSpent} budget={state.budget} />
+        <PipelineProgress
+          stages={state.stages}
+          stageProgress={state.stageProgress}
+          costSpent={state.costSpent}
+          budget={state.budget}
+        />
 
         {state.status === 'failed' && (
           <section

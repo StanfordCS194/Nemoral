@@ -111,6 +111,7 @@ export interface RunProvenance {
 export interface TrainingState {
   status: RunStatus;
   stage: number;
+  stageProgress?: number;
   prompt: string;
   budget: number;
   taskType: TaskType;

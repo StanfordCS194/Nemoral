@@ -326,11 +326,6 @@ export default function FinalResults({ state, onReset }: Props) {
             >
               {isInferring ? 'Running…' : 'Test Final Model'}
             </button>
-            {inferenceResult?.labelSpace?.length ? (
-              <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                Labels: {inferenceResult.labelSpace.join(', ')}
-              </span>
-            ) : null}
           </div>
           {inferenceError ? (
             <p style={{ fontSize: '12px', color: 'var(--danger)', marginBottom: '0.75rem' }}>{inferenceError}</p>
@@ -346,9 +341,20 @@ export default function FinalResults({ state, onReset }: Props) {
                 gap: '0.5rem',
               }}
             >
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Prediction</span>
-                <code style={{ fontSize: '12px', color: 'var(--text-primary)', whiteSpace: 'pre-wrap' }}>
+              <div
+                style={{
+                  background: 'var(--bg-surface)',
+                  border: '0.5px solid var(--border-subtle)',
+                  borderRadius: '6px',
+                  padding: '0.875rem',
+                  display: 'grid',
+                  gap: '0.35rem',
+                }}
+              >
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                  Predicted label
+                </span>
+                <code style={{ fontSize: '18px', color: 'var(--text-primary)', whiteSpace: 'pre-wrap' }}>
                   {(inferenceResult.predictedLabel ?? inferenceResult.outputText) || '—'}
                 </code>
               </div>
@@ -365,17 +371,35 @@ export default function FinalResults({ state, onReset }: Props) {
                 </code>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Prompt used</span>
-                <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
-                  {inferenceResult.promptUsed || '—'}
-                </code>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
                 <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Raw output</span>
                 <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
                   {inferenceResult.outputText || '—'}
                 </code>
               </div>
+              {inferenceResult.labelSpace?.length ? (
+                <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr', gap: '0.75rem' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Allowed labels</span>
+                  <code style={{ fontSize: '11px', color: 'var(--text-secondary)', whiteSpace: 'pre-wrap' }}>
+                    {inferenceResult.labelSpace.join(', ')}
+                  </code>
+                </div>
+              ) : null}
+              <details>
+                <summary style={{ fontSize: '11px', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                  Show inference prompt
+                </summary>
+                <code
+                  style={{
+                    display: 'block',
+                    marginTop: '0.5rem',
+                    fontSize: '11px',
+                    color: 'var(--text-secondary)',
+                    whiteSpace: 'pre-wrap',
+                  }}
+                >
+                  {inferenceResult.promptUsed || '—'}
+                </code>
+              </details>
             </div>
           ) : null}
         </div>

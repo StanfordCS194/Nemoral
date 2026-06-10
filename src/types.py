@@ -113,6 +113,8 @@ class DatasetResult(TypedDict):
     mode_used: str   # 'A' | 'B' | 'C'
     quality_notes: str
     validation_report: ValidationReport
+    schema: NotRequired[dict[str, Any]]
+    artifact_paths: NotRequired[dict[str, str]]
 
 
 class HFCandidate(TypedDict):

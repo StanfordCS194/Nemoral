@@ -112,6 +112,7 @@ export function useTrainingSimulation() {
   const [state, setState] = useState<TrainingState>({
     status: 'idle',
     stage: -1,
+    stageProgress: 0,
     prompt: '',
     budget: 50,
     taskType: 'classification',
@@ -151,6 +152,7 @@ export function useTrainingSimulation() {
     setState({
       status: 'running',
       stage: 0,
+      stageProgress: 0.02,
       prompt,
       budget,
       taskType,
@@ -176,9 +178,31 @@ export function useTrainingSimulation() {
           const stages = prev.stages.map((s, i) =>
             i === stageIdx ? { ...s, status: 'in-progress' as const } : s
           );
-          return { ...prev, stages, stage: stageIdx };
+          return {
+            ...prev,
+            stages,
+            stage: stageIdx,
+            stageProgress: Math.max(prev.stageProgress ?? 0, stageIdx / STAGE_DURATIONS.length),
+          };
         });
       }, stageStart);
+
+      const progressTicks = Math.max(3, Math.floor(dur / 400));
+      for (let tick = 1; tick <= progressTicks; tick++) {
+        schedule(() => {
+          setState(prev => {
+            const fraction = tick / progressTicks;
+            const overall = Math.min(
+              0.98,
+              (stageIdx + fraction * 0.92) / STAGE_DURATIONS.length,
+            );
+            return {
+              ...prev,
+              stageProgress: Math.max(prev.stageProgress ?? 0, overall),
+            };
+          });
+        }, stageStart + (tick * dur) / (progressTicks + 1));
+      }
 
       // Emit logs staggered through the stage
       STAGE_LOGS[stageIdx].forEach((log, li) => {
@@ -256,7 +280,11 @@ export function useTrainingSimulation() {
           const stages = prev.stages.map((s, i) =>
             i === stageIdx ? { ...s, status: 'complete' as const } : s
           );
-          return { ...prev, stages };
+          return {
+            ...prev,
+            stages,
+            stageProgress: Math.max(prev.stageProgress ?? 0, (stageIdx + 1) / STAGE_DURATIONS.length),
+          };
         });
       }, stageStart + dur - 50);
 
@@ -265,7 +293,7 @@ export function useTrainingSimulation() {
 
     // Mark complete
     schedule(() => {
-      setState(prev => ({ ...prev, status: 'complete', stage: 5, provenance: SIMULATION_PROVENANCE }));
+      setState(prev => ({ ...prev, status: 'complete', stage: 5, stageProgress: 1, provenance: SIMULATION_PROVENANCE }));
     }, cursor + 100);
   }, [schedule, appendLog]);
 
@@ -274,6 +302,7 @@ export function useTrainingSimulation() {
     setState({
       status: 'idle',
       stage: -1,
+      stageProgress: 0,
       prompt: '',
       budget: 50,
       taskType: 'classification',
@@ -294,6 +323,7 @@ export function useTrainingSimulation() {
     setState(prev => ({
       ...prev,
       status: prev.status === 'running' ? 'cancelled' : prev.status,
+      stageProgress: prev.stageProgress ?? 0,
       logs: [
         {
           time: new Date().toLocaleTimeString('en-US', { hour12: false }),

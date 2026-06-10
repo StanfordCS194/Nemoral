@@ -6,6 +6,7 @@ function makeInitialState(): TrainingState {
   return {
     status: 'idle',
     stage: -1,
+    stageProgress: 0,
     prompt: '',
     budget: 50,
     taskType: 'classification',
@@ -31,6 +32,7 @@ function makeStartingState(
   return {
     status: 'running',
     stage: 0,
+    stageProgress: 0.02,
     prompt,
     budget,
     taskType,
@@ -101,6 +103,7 @@ function stateFromBackend(next: BackendRunState): TrainingState {
   return withTerminalStages({
     status: next.status,
     stage: next.stage,
+    stageProgress: next.stageProgress ?? 0,
     prompt: next.prompt,
     budget: next.budget,
     taskType: next.taskType,
