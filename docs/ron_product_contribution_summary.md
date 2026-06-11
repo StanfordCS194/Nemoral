@@ -288,3 +288,5 @@ The single most important area of my contribution was implementing and integrati
 - live inference and transparent run-time explanations in the final demo
 
 This work is visible in the GitHub codebase, integrated into the shipped product path, and backed by tests, artifacts, and demo-visible behavior.
+
+Final submission branch synced with main.
