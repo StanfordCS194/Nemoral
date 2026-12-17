@@ -1,8 +1,6 @@
 # Nemoral: An Autonomous Self-Improving ML Training Agent
 
-Welcome to the repository for **Team Nemoral** — Stanford CS194, Spring 2026.
 
-> Give it a plain-English prompt and a budget. Get back a trained model. No infra knowledge required.
 
 Nemoral is a multi-agent training pipeline for chat-style supervised fine-tuning. The current V1 path is:
 
