@@ -1,6 +1,14 @@
 # Nemoral: An Autonomous Self-Improving ML Training Agent
 
+## Demo
 
+Give Nemoral a goal and a budget. In this demo, it prepares a movie review dataset, fine-tunes a sentiment classifier, and compares experiments under a $50 cap.
+
+**[Download the full demo (MP4, 1:57, 19.5 MB)](https://github.com/StanfordCS194/Nemoral/raw/refs/heads/main/Team%2026%20Demo.mp4)**
+
+[![Preview of Nemoral moving from a training objective through dataset review, model selection, and experiment results](docs/nemoral-demo.gif)](https://github.com/StanfordCS194/Nemoral/raw/refs/heads/main/Team%2026%20Demo.mp4)
+
+## How it works
 
 Nemoral is a multi-agent training pipeline for chat-style supervised fine-tuning. The current V1 path is:
 
